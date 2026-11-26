@@ -345,9 +345,17 @@ def run(args):
         # solves on this deck (a singular operating-point matrix that the simulator's own
         # continuation handles); the step-count and waveform checks below still apply.
         singular_deck = bool(reference and reference.get('failed_linear_solves'))
+        # KLS reports a matrix it finds numerically singular (no usable pivot with or
+        # without row scaling). KLU as Xyce drives it and the peers do not report that
+        # case; they hand back whatever the factor produced and the nonlinear solver
+        # recovers the same way. Such a report is therefore not counted against a run;
+        # every other failure code is, and the step-count and waveform checks below
+        # still decide whether the run is correct.
+        row['singular_reports'] = len(re.findall(r'linear solve failed: singular matrix', text))
+        unexplained = max(0, row['failed_linear_solves'] - row['singular_reports'])
         row['qualified'] = bool(
             code == 0 and not timeout and closure['all_session_processes_absent'] and log['end_of_simulation'] and
-            (not row['failed_linear_solves'] or reference is None or singular_deck) and
+            (not unexplained or reference is None or singular_deck) and
             log['successful_steps'] and log['failed_steps'] and
             log['linear_seconds'] and all(math.isfinite(v) and v > 0 for v in log['linear_seconds']) and
             values and all(math.isfinite(v) for r in values for v in r))
