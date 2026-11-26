@@ -4180,6 +4180,54 @@ static void maybe_promote_symbolic_ordering(
   kls_separator_analysis_clear(&trial_separator);
 }
 
+/* With one numeric worker the factor's arithmetic is the whole recurring
+   cost and dependency depth is irrelevant, so a minimum-fill ordering may be
+   taken on predicted work alone.  Estimates are approximate upper bounds;
+   require a clear saving. */
+static void maybe_promote_serial_work_ordering(
+  UF_long n,
+  UF_long *col_ptr,
+  UF_long *row_idx,
+  const kls_options *symbolic_options,
+  kls_ordering trial_ordering,
+  trilinos_klu_l_symbolic **best_symbolic_io,
+  trilinos_klu_l_common *best_common_io,
+  kls_ordering *best_ordering_io,
+  double *best_score_io,
+  double work_ratio,
+  kls_separator_analysis *best_separator_io) {
+  if (*best_symbolic_io == NULL || !((*best_symbolic_io)->est_flops > 0.0) ||
+      !isfinite((*best_symbolic_io)->est_flops)) {
+    return;
+  }
+  kls_options trial_options = *symbolic_options;
+  trial_options.use_btf = (*best_symbolic_io)->do_btf ? 1 : 0;
+  trilinos_klu_l_symbolic *trial_symbolic = NULL;
+  trilinos_klu_l_common trial_common;
+  kls_separator_analysis trial_separator;
+  memset(&trial_separator, 0, sizeof(trial_separator));
+  if (analyze_with_ordering(n, col_ptr, row_idx, &trial_options,
+                            trial_ordering, &trial_symbolic, &trial_common,
+                            &trial_separator) != KLS_OK) {
+    return;
+  }
+  const double trial_score = symbolic_score(trial_symbolic);
+  if (isfinite(trial_score) && trial_score <= *best_score_io &&
+      trial_symbolic->est_flops > 0.0 &&
+      trial_symbolic->est_flops <=
+        work_ratio * (*best_symbolic_io)->est_flops) {
+    trilinos_klu_l_free_symbolic(best_symbolic_io, best_common_io);
+    *best_symbolic_io = trial_symbolic;
+    *best_common_io = trial_common;
+    *best_ordering_io = trial_ordering;
+    *best_score_io = trial_score;
+    kls_separator_analysis_move(best_separator_io, &trial_separator);
+    return;
+  }
+  trilinos_klu_l_free_symbolic(&trial_symbolic, &trial_common);
+  kls_separator_analysis_clear(&trial_separator);
+}
+
 /* A generic AUTO ordering proposal can be computed beside the retained
    minimum-degree analysis.  The worker owns only its symbolic result; the
    canonical pattern is immutable until select_candidate returns.  Keeping
@@ -11940,6 +11988,41 @@ static int kls_choose_symbolic_inner(UF_long n,
   const int policy_reserved=seed_status==KLS_OK && seed_symbolic &&
     kls_policy_reserve(policy,policy_estimate);
   const int policy_admitted=seed_status!=KLS_OK || !seed_symbolic || policy_reserved;
+  /* One numeric worker: recurring cost is the factor's arithmetic alone, and
+     the concurrent minimum-fill portfolio above never starts.  Try a single
+     minimum-fill candidate synchronously when (a) the retained factor is
+     mostly fill, so there is work an ordering can remove, and (b) the cost
+     model prices the extra quotient-graph pass at no more than half of one
+     numeric refactorization, so a one-shot caller loses at most that.  The
+     candidate replaces AMD only on a ten percent predicted-work saving
+     without more fill, the same margin as the portfolio's promotions.
+     Calibrated on the generated families (rcmesh 2^11..2^13 gain 2-19%,
+     smaller meshes and non-fill circuits never run the candidate). */
+  if (options->threads < 2 && seed_status == KLS_OK && seed_symbolic != NULL) {
+    double seed_score = symbolic_score(seed_symbolic);
+    kls_ordering seed_ordering = KLS_ORDERING_AMD;
+    const double serial_graph_seconds = kls_policy_graph_seconds(policy,
+      (double)n, (double)col_ptr[n], column_pair_work);
+    const double serial_refactor_seconds =
+      kls_policy_numeric_seconds(policy, (double)col_ptr[n], seed_score,
+        seed_symbolic->est_flops, (double)seed_symbolic->nblocks, 1.0, 0.0) -
+      kls_policy_numeric_seconds(policy, (double)col_ptr[n], seed_score,
+        seed_symbolic->est_flops, (double)seed_symbolic->nblocks, 0.0, 0.0);
+    if (isfinite(seed_score) && seed_score > 2.0 * (double)col_ptr[n] &&
+        isfinite(serial_graph_seconds) && isfinite(serial_refactor_seconds) &&
+        serial_graph_seconds <= 0.5 * serial_refactor_seconds) {
+      maybe_promote_serial_work_ordering(
+        n, col_ptr, row_idx, symbolic_options, KLS_ORDERING_AMF3,
+        &seed_symbolic, &seed_common, &seed_ordering, &seed_score,
+        0.90, &seed_separator);
+      if (seed_ordering != KLS_ORDERING_AMD) {
+        if(policy_reserved)kls_policy_charge(policy,policy_estimate,0.0);
+        *symbolic_out=seed_symbolic;*common_out=seed_common;
+        *selected_ordering_out=seed_ordering;*score_out=seed_score;
+        kls_separator_analysis_move(separator_out,&seed_separator);return KLS_OK;
+      }
+    }
+  }
   if(!policy_admitted) {
 #ifdef KLS_POLICY_REUSE_EVENT
     KLS_POLICY_REUSE_EVENT(seed_symbolic);
