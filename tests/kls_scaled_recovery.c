@@ -27,8 +27,25 @@ static void witness(size_t n,size_t nz,const int64_t *p,const int64_t *j,
     int status=kls_solve(s,2,rhs,n+1,x,n+1);
     assert(s->numeric==incumbent);
     if(mode==0) {
-      assert(status==KLS_ERR_SOLVE_FAILED && !s->private_scaled_recovery);
-      for(size_t i=0;i<2*(n+1);++i) assert(x[i]==91);
+      /* A fixed unscaled factor has no scaled recovery. Its answer misses
+       * the plain rule only on rows that sit below one rounding unit of
+       * their own scale, so the last-resort floor accepts it and stays
+       * armed for this pattern. */
+      assert(status==KLS_OK && !s->private_scaled_recovery);
+      assert(s->componentwise_floor_active && s->componentwise_floor_accepts>0);
+      assert(x[n]==91 && x[2*n+1]==91);
+      int plain_rejected=0;
+      for(int k=0;k<2;++k) {
+        long double bound;
+        plain_rejected+=kls_componentwise_certify(n,p,j,a,rhs+k*(n+1),
+            x+k*(n+1),1,NULL,&bound)==0;
+        assert(kls_componentwise_certify_floor(n,p,j,a,rhs+k*(n+1),
+            x+k*(n+1),1,&bound)==1);
+      }
+      assert(plain_rejected>0);
+      /* A new analysis disarms the floor. */
+      assert(kls_analyze_csr(s,KLS_INDEX_INT64,n,p,j,0,&o)==KLS_OK);
+      assert(!s->componentwise_floor_active);
       kls_destroy(s);continue;
     }
     assert(status==KLS_OK && x[n]==91 && x[2*n+1]==91);

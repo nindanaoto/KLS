@@ -36,6 +36,14 @@ int kls_componentwise_certify_correction(kls_componentwise_plan **plan,int threa
 int kls_componentwise_certify(size_t n, const int64_t *p,
     const int64_t *rows, const double *a, const double *b, const double *x,
     int transpose, double *residual, long double *upper);
+/* The plain rule, except that a row is also accepted when its whole magnitude
+ * |b_i|+sum_j|a_ij x_j| and its residual are both at most
+ * DBL_EPSILON * sum_j|a_ij| * max_k|x_k|. The solver consults this only for a
+ * matrix pattern on which corrections and scaled recovery have already failed
+ * the plain rule. Full interval pass on the calling thread; no correction. */
+int kls_componentwise_certify_floor(size_t n, const int64_t *p,
+    const int64_t *rows, const double *a, const double *b, const double *x,
+    int transpose, long double *upper);
 /* Private verdict/correction interface. All current rows must satisfy the
  * same componentwise tolerance. The successful bound is not part of this
  * interface's output contract. On rejection, failure_upper and correction

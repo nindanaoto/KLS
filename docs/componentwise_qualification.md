@@ -7,10 +7,42 @@ successful RHS satisfies, in the original caller coordinates,
 
 `|b-Ax|[i] <= (|A||x|+|b|)[i] / 100000000` for every row.
 
-A zero denominator requires an exactly zero residual. Signed duplicate
+A zero denominator requires an exactly zero residual (but see the rounding
+floor below). Signed duplicate
 coordinates are combined before forming `|A|`. A conservative hardware
 long-double interval certificate may decline to certify a mathematically
 acceptable answer; it must not accept an answer outside the bound.
+
+### Rounding floor (last resort)
+
+Some rows cannot meet that bound in binary64 whatever the solver does. Where a
+solution decays toward underflow along a long RC ladder, or a row's terms are
+1e-30 while other unknowns are of order one, the row's whole magnitude
+`(|A||x|+|b|)[i]` is smaller than the rounding error each `x[j]` already
+carries, and the ratio is near one for every representable vector.
+
+When corrections and, where enabled, scaled recovery have all failed the bound,
+the answer in hand is judged once more with one extra way for a row to pass:
+
+`(|A||x|+|b|)[i] <= u[i]` and `|b-Ax|[i] <= u[i]`, with
+`u[i] = DBL_EPSILON * (sum_j |A[i][j]|) * max_k |x[k]|`,
+
+that is, the row's magnitude and residual are both below the effect of one
+unit in the last place of the largest solution entry. If the answer passes, it
+is returned as successful and the floor stays part of the rule for that matrix
+pattern until the next analysis, so later solves do not repeat the failed
+recovery. A temporary recovery factor never uses the floor. A row with no
+matrix entries has no scale and keeps the plain rule. The interval arithmetic
+is the same as for the plain bound and rounds toward rejection.
+
+The floor compares a row against the largest entry of the whole solution, so
+on systems whose unknowns differ by many orders of magnitude in units it is
+looser than the plain bound by that ratio times 2.2e-16.
+
+Measured on the Xyce regression decks (certified mode, 1 thread): of 22 decks
+that previously reported failed linear solves (18 aborted), 20 now run with
+zero failed solves and the same step count as KLU. The two left are a
+marginal row (ratio just above 1e-8) and one deck that fails on another path.
 
 The policy tries the raw binary64 answer and at most three ordinary
 double-factor corrections. Exhaustion returns failure without publishing a

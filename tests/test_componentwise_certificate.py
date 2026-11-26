@@ -25,6 +25,9 @@ class CertificateTests(unittest.TestCase):
             C.POINTER(C.c_double),C.POINTER(C.c_double),C.POINTER(C.c_double),
             C.c_int,C.POINTER(C.c_double),C.POINTER(C.c_longdouble)]
         cls.check.restype = C.c_int
+        cls.floor = cls.lib.kls_componentwise_certify_floor
+        cls.floor.argtypes = [*cls.check.argtypes[:7],C.POINTER(C.c_longdouble)]
+        cls.floor.restype = C.c_int
         cls.verdict = cls.lib.kls_test_verdict
         cls.verdict.argtypes = cls.check.argtypes
         cls.verdict.restype = C.c_int
@@ -73,6 +76,19 @@ class CertificateTests(unittest.TestCase):
         for (i,j),av in coeff.items():
             product=av*F(x[j]);residual[i]-=product;den[i]+=abs(product)
         exact=all(abs(r)<=d/F(10**8) for r,d in zip(residual,den))
+        # Rounding floor: a row may instead have both its magnitude and its
+        # residual below DBL_EPSILON * sum|a_ij| * max|x|.
+        rowsum=[F(0)]*n
+        for (i,j),av in coeff.items(): rowsum[i]+=abs(av)
+        xmax=max((abs(F(v)) for v in x),default=F(0))
+        unit=[F(2)**-52*s*xmax for s in rowsum]
+        exact_floor=all(abs(r)<=d/F(10**8) or (d<=u and abs(r)<=u)
+                        for r,d,u in zip(residual,den,unit))
+        floor_bound=C.c_longdouble()
+        floored=self.floor(n,pp,rr,aa,bb,xx,int(transpose),C.byref(floor_bound))
+        self.assertIn(floored,(0,1))
+        if floored==1:self.assertTrue(exact_floor,(p,rows,a,b,x,transpose))
+        if not exact_floor:self.assertEqual(got,0)
         def verify(result,upper):
             if result!=1:return
             self.assertTrue(exact,(p,rows,a,b,x,transpose))
@@ -153,6 +169,31 @@ class CertificateTests(unittest.TestCase):
                                 int(transpose),threads,mode)
                             if equal==-2:self.skipTest('row proof unavailable')
                             self.assertEqual(equal,1,(n,reject,transpose,threads,mode))
+
+    def test_rounding_floor(self):
+        # Row 1 holds a term far below one unit in the last place of x[0];
+        # x[1] carries none of it, so the plain ratio is one.
+        for coupling,accept in ((1e-20,1),(1e-10,0)):
+            p=[0,2,3];rows=[0,1,1];a=[1.,coupling,1.]
+            b=[1.,coupling*1e-5];x=[1.,0.]
+            pp=(C.c_int64*3)(*p);rr=(C.c_int64*3)(*rows)
+            aa=(C.c_double*3)(*a);bb=(C.c_double*2)(*b);xx=(C.c_double*2)(*x)
+            bound=C.c_longdouble()
+            self.assertEqual(self.check(2,pp,rr,aa,bb,xx,0,None,C.byref(bound)),0)
+            self.assertEqual(self.floor(2,pp,rr,aa,bb,xx,0,C.byref(bound)),accept)
+            self.compare(2,p,rows,a,b,x)
+        # The transposed operator reads the same entries by column.
+        p=[0,1,3];rows=[0,0,1];a=[1.,1e-20,1.];b=[1.,1e-25];x=[1.,0.]
+        pp=(C.c_int64*3)(*p);rr=(C.c_int64*3)(*rows)
+        aa=(C.c_double*3)(*a);bb=(C.c_double*2)(*b);xx=(C.c_double*2)(*x)
+        bound=C.c_longdouble()
+        self.assertEqual(self.check(2,pp,rr,aa,bb,xx,1,None,C.byref(bound)),0)
+        self.assertEqual(self.floor(2,pp,rr,aa,bb,xx,1,C.byref(bound)),1)
+        # A zero matrix row has no scale: a nonzero right-hand side stays rejected.
+        p=[0,1,1];rows=[0];a=[1.];b=[1.,1e-300];x=[1.,0.]
+        pp=(C.c_int64*3)(*p);rr=(C.c_int64*1)(*rows)
+        aa=(C.c_double*1)(*a);bb=(C.c_double*2)(*b);xx=(C.c_double*2)(*x)
+        self.assertEqual(self.floor(2,pp,rr,aa,bb,xx,0,C.byref(bound)),0)
 
     def test_parallel_bounds(self):
         if not self.lib.kls_test_parallel_available():self.skipTest('OpenMP fast proof unavailable')

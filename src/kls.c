@@ -1384,6 +1384,12 @@ struct kls_solver {
   int private_scaled_recovery_pending;
   uint64_t private_scaled_recovery_updates, private_scaled_recovery_accepts;
   uint64_t private_scaled_recovery_builds;
+  /* Set once corrections and scaled recovery have both failed the plain
+   * componentwise rule on this pattern and the rounding floor accepted the
+   * answer; cleared with the matrix. While set, a failed plain check consults
+   * the floor before any correction or recovery. */
+  int componentwise_floor_active;
+  uint64_t componentwise_floor_accepts;
   /* Optional small-BTF state follows existing fields to preserve their layout. */
   kls_small_btf_fallback small_btf_fallback;
   _Atomic int compact_btf_policy;
@@ -8271,6 +8277,8 @@ static void clear_matrix(kls_solver *solver) {
   solver->private_scaled_recovery_updates=0;
   solver->private_scaled_recovery_accepts=0;
   solver->private_scaled_recovery_builds=0;
+  solver->componentwise_floor_active=0;
+  solver->componentwise_floor_accepts=0;
   kls_metis_race_abandon(solver);
   destroy_refactor_pool(solver);
   free_numeric(solver);
@@ -13912,6 +13920,13 @@ static int private_componentwise_finish(kls_solver *s,int transpose,int64_t nrhs
           executor,executor?s:NULL,&work);
       if(certified==1) break;
       if(certified<0) {status=KLS_ERR_OUT_OF_MEMORY;goto done;}
+      if(s->componentwise_floor_active) {
+        long double floor_upper;
+        const int floored=kls_componentwise_certify_floor(a->n,a->p,a->rows,
+            a->values,br,xr,certificate_transpose,&floor_upper);
+        if(floored<0) {status=KLS_ERR_OUT_OF_MEMORY;goto done;}
+        if(floored==1) {++s->componentwise_floor_accepts;break;}
+      }
       if(step==KLS_COMPONENTWISE_MAX_CORRECTIONS) {status=KLS_ERR_SOLVE_FAILED;goto done;}
       /* The failed interval check captured the correction RHS in the same
        * pass. A nonfinite bound still means no usable residual. */
@@ -13954,8 +13969,20 @@ static int private_caller_finish_storage(kls_solver *s, int transpose, int64_t n
     const double start=kls_now_seconds(),prior=s->stats.solve_seconds;
     const int kernel_status=status;
     status=private_componentwise_finish(s,transpose,nrhs,saved,x,ldx,status);
-    if(kernel_status==KLS_OK && status==KLS_ERR_SOLVE_FAILED)
+    if(kernel_status==KLS_OK && status==KLS_ERR_SOLVE_FAILED) {
       status=private_componentwise_scaled_recover(s,transpose,nrhs,saved,x,ldx);
+      /* Last resort: corrections and recovery could not reach the plain
+       * rule. Judge the answer in hand with the rounding floor; if that
+       * passes, the floor stays part of the rule for this pattern, so later
+       * solves do not repeat the failed recovery. A recovery trial never
+       * floors: its purpose is to reach the plain rule. */
+      if(status==KLS_ERR_SOLVE_FAILED && !s->componentwise_floor_active &&
+         !s->private_cold_trial) {
+        s->componentwise_floor_active=1;
+        status=private_componentwise_finish(s,transpose,nrhs,saved,x,ldx,KLS_OK);
+        if(status!=KLS_OK) s->componentwise_floor_active=0;
+      }
+    }
     s->stats.solve_seconds=prior+kls_now_seconds()-start;
     if(owns_saved)free(saved);
     return status;

@@ -89,10 +89,28 @@ done:
 #endif
 }
 
-static int componentwise_certify_body(size_t n, const int64_t *p,
+/* Rounding-level row floor, used only by kls_componentwise_certify_floor.
+ * A row qualifies when both its whole magnitude |b_i|+sum_j|a_ij x_j| and its
+ * residual are at most DBL_EPSILON * sum_j|a_ij| * max_k|x_k|: one unit in the
+ * last place of the largest solution entry, seen through that row. Such a row
+ * holds nothing binary64 can resolve. Where the solution decays toward
+ * underflow, or a row's terms are 1e-30 while other entries of x are of order
+ * one, every x_j already carries more rounding error than the row's own
+ * magnitude and the plain ratio is near one for any representable vector.
+ * den and rowsum are lower bounds, error is an upper bound, and the products
+ * round toward rejection. */
+static int componentwise_rounding_floor_accept(long double error,
+    long double den,long double rowsum,long double xmax) {
+  const long double scale=interval_outward(rowsum*xmax,-INFINITY);
+  if(!isfinite(scale) || !(scale>0)) return 0;
+  const long double unit=interval_outward(DBL_EPSILON*scale,-INFINITY);
+  return den<=unit && error<=unit;
+}
+
+static int componentwise_certify_core(size_t n, const int64_t *p,
     const int64_t *rows, const double *a, const double *b, const double *x,
     int transpose, double *residual, long double *upper, double **correction,
-    int accumulated_rejected) {
+    int accumulated_rejected, int rounding_floor) {
   if (upper) *upper=INFINITY;
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0)
 #error Componentwise certification requires strict floating point semantics
@@ -126,16 +144,18 @@ static int componentwise_certify_body(size_t n, const int64_t *p,
     }
     residual=*correction;
   }
-  long double *w=malloc((n?5*n:5)*sizeof(*w));
+  long double *w=malloc((n?6*n:6)*sizeof(*w));
   size_t *indices=malloc((n?2*n:2)*sizeof(*indices));
   if (!w || !indices) { free(w);free(indices);return -1; }
-  long double *lo=w,*hi=lo+n,*den=hi+n,*al=den+n,*ah=al+n;
+  long double *lo=w,*hi=lo+n,*den=hi+n,*al=den+n,*ah=al+n,*rowsum=ah+n;
+  long double xmax=0;
   size_t *mark=indices,*touched=mark+n;
   int accepted=0,correction_valid=1;
   for(size_t i=0;i<n;++i) {
     volatile long double bi=(long double)b[i],xi=(long double)x[i];
     if(!isfinite(bi)||!isfinite(xi)) goto done;
-    lo[i]=hi[i]=bi;den[i]=fabsl(bi);mark[i]=SIZE_MAX;
+    lo[i]=hi[i]=bi;den[i]=fabsl(bi);mark[i]=SIZE_MAX;rowsum[i]=0;
+    if(fabsl(xi)>xmax) xmax=fabsl(xi);
   }
   for(size_t j=0;j<n;++j) {
     if(p[j]<0 || p[j]>p[j+1] || p[j+1]>p[n]) goto done;
@@ -156,6 +176,11 @@ static int componentwise_certify_body(size_t n, const int64_t *p,
     for(size_t k=0;k<count;++k) {
       const size_t i=touched[k],dest=transpose?j:i,src=transpose?i:j;
       volatile long double xv=(long double)x[src];
+      if(rounding_floor) {
+        /* Lower bound of the coalesced |a_ij|; feeds only the floor. */
+        const long double entry=al[i]>0?al[i]:(ah[i]<0?-ah[i]:0);
+        if(entry>0) rowsum[dest]=interval_outward(rowsum[dest]+entry,-INFINITY);
+      }
       if(xv==0 || (al[i]==0 && ah[i]==0)) continue;
       long double pl=interval_outward((xv>0?al[i]:ah[i])*xv,-INFINITY);
       long double ph=interval_outward((xv>0?ah[i]:al[i])*xv,INFINITY);
@@ -174,6 +199,10 @@ static int componentwise_certify_body(size_t n, const int64_t *p,
   {
     const long double tolerance=interval_outward(
         1.0L/KLS_COMPONENTWISE_TOLERANCE_DENOMINATOR,-INFINITY);
+    /* A floor-accepted row may still satisfy the plain rule exactly, so the
+     * reported bound must then cover a ratio of up to the tolerance. */
+    const long double tolerance_up=interval_outward(
+        1.0L/KLS_COMPONENTWISE_TOLERANCE_DENOMINATOR,INFINITY);
     long double maximum=0;accepted=1;
     for(size_t i=0;i<n;++i) {
       if(!isfinite(lo[i])||!isfinite(hi[i])||!isfinite(den[i])) {accepted=0;goto done;}
@@ -189,6 +218,12 @@ static int componentwise_certify_body(size_t n, const int64_t *p,
         } else residual[i]=(double)midpoint;
       }
       if(error==0) continue;
+      if(rounding_floor &&
+         (den[i]==0 || error>interval_outward(tolerance*den[i],-INFINITY)) &&
+         componentwise_rounding_floor_accept(error,den[i],rowsum[i],xmax)) {
+        if(tolerance_up>maximum) maximum=tolerance_up;
+        continue;
+      }
       if(den[i]==0) {maximum=INFINITY;accepted=0;continue;}
       const long double ratio=interval_outward(error/den[i],INFINITY);
       if(ratio>maximum) maximum=ratio;
@@ -201,6 +236,20 @@ static int componentwise_certify_body(size_t n, const int64_t *p,
   }
 done:
   free(w);free(indices);return accepted;
+}
+
+static int componentwise_certify_body(size_t n, const int64_t *p,
+    const int64_t *rows, const double *a, const double *b, const double *x,
+    int transpose, double *residual, long double *upper, double **correction,
+    int accumulated_rejected) {
+  return componentwise_certify_core(n,p,rows,a,b,x,transpose,residual,upper,
+      correction,accumulated_rejected,0);
+}
+
+int kls_componentwise_certify_floor(size_t n,const int64_t *p,
+    const int64_t *rows,const double *a,const double *b,const double *x,
+    int transpose,long double *upper) {
+  return componentwise_certify_core(n,p,rows,a,b,x,transpose,NULL,upper,NULL,1,1);
 }
 
 int kls_componentwise_certify(size_t n,const int64_t *p,
