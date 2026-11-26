@@ -8893,6 +8893,28 @@ int kls_factor(kls_solver *solver, const double *values) {
     status=private_factor_body(solver,values);
     solver->stats.factor_seconds=kls_now_seconds()-fallback_start;
   }
+  if(values && solver && status==KLS_ERR_SINGULAR &&
+     solver->options.scale==KLS_SCALE_AUTO && solver->common.scale<=0 &&
+     !solver->solve_recovery_active && solver->symbolic!=NULL) {
+    /* Leaving rows unscaled is a speed choice under automatic scaling, and
+       this factor has just disproved it. A matrix whose entries span hundreds
+       of decades (a diverging Newton iterate of a device-physics model, say)
+       can overflow or cancel to a zero or non-finite pivot unscaled, while
+       the same matrix with each row divided by its largest entry factors
+       normally. Factor once more with max-row scaling before calling the
+       matrix singular; a matrix that really is singular fails again. */
+    const double previous=solver->stats.factor_seconds,start=kls_now_seconds();
+    const int saved_full_factor_preferred=solver->full_factor_preferred;
+    solver->solve_recovery_active=1;
+    solver->options.scale=2;
+    solver->common.scale=2;
+    solver->full_factor_preferred=1;
+    status=private_factor_body(solver,values);
+    solver->options.scale=KLS_SCALE_AUTO;
+    solver->full_factor_preferred=saved_full_factor_preferred;
+    solver->solve_recovery_active=0;
+    solver->stats.factor_seconds=previous+kls_now_seconds()-start;
+  }
   return private_numeric_snapshot_finish(solver, values, status, public_epoch);
 }
 static int private_factor_body(kls_solver *solver, const double *values) {
