@@ -1276,6 +1276,9 @@ struct kls_solver {
   int auto_pivot_checked;
   int auto_scale_checked;
   int auto_scale_value_certified;
+  int auto_scale_revisit; /* measured scaled/unscaled comparison of a
+                             re-pivoting factor: 0 not made, 1 scaled kept,
+                             -1 unscaled kept */
   int auto_scale_unscaled_trial_certified;
   int auto_scale_deferred;
   int tight_pivot_deferred; /* repeated lifecycle: evaluate the tight-pivot
@@ -8930,6 +8933,55 @@ int kls_factor(kls_solver *solver, const double *values) {
   }
   return private_numeric_snapshot_finish(solver, values, status, public_epoch);
 }
+/* Rows are left unscaled as a speed choice made from the first values.  A
+   factor that replaces one whose pivots stopped holding, leaves the diagonal
+   the ordering was computed for, and fills beyond what the analysis predicted
+   has disproved the premise of that choice.  Compare, once per matrix, the
+   same values with every row divided by its largest entry, and keep whichever
+   complete factor is smaller and stays closer to the diagonal; the verdict
+   stands for later factors of this matrix.  Returns the seconds spent. */
+static double kls_auto_scale_revisit(kls_solver *solver,
+                                     double *numeric_values,
+                                     int had_numeric) {
+  if (!had_numeric || solver->auto_scale_revisit != 0 ||
+      solver->options.scale != KLS_SCALE_AUTO || solver->common.scale > 0 ||
+      solver->solve_recovery_active || solver->numeric == NULL ||
+      solver->common.status != TRILINOS_KLU_OK ||
+      solver->common.noffdiag <= 0 ||
+      !(solver->symbolic->lnz > 0.0) || !(solver->symbolic->unz > 0.0) ||
+      (double)(solver->numeric->lnz + solver->numeric->unz) <=
+        solver->symbolic->lnz + solver->symbolic->unz) {
+    return 0.0;
+  }
+  const double start = kls_now_seconds();
+  trilinos_klu_l_numeric *unscaled = solver->numeric;
+  const trilinos_klu_l_common unscaled_common = solver->common;
+  const UF_long unscaled_fill = unscaled->lnz + unscaled->unz;
+  solver->numeric = NULL;
+  solver->common.scale = 2;
+  solver->numeric = trilinos_klu_l_factor(solver->col_ptr, solver->row_idx,
+                                          numeric_values, solver->symbolic,
+                                          &solver->common);
+  if (solver->numeric != NULL && solver->common.status == TRILINOS_KLU_OK &&
+      solver->numeric->lnz + solver->numeric->unz < unscaled_fill &&
+      solver->common.noffdiag < unscaled_common.noffdiag) {
+    trilinos_klu_l_free_numeric(&unscaled, &solver->common);
+    solver->auto_scale_revisit = 1;
+  } else {
+    if (solver->numeric != NULL) {
+      trilinos_klu_l_free_numeric(&solver->numeric, &solver->common);
+    }
+    const size_t memusage = solver->common.memusage;
+    const size_t mempeak = solver->common.mempeak;
+    solver->common = unscaled_common;
+    solver->common.memusage = memusage;
+    solver->common.mempeak = mempeak;
+    solver->numeric = unscaled;
+    solver->auto_scale_revisit = -1;
+  }
+  return kls_now_seconds() - start;
+}
+
 static int private_factor_body(kls_solver *solver, const double *values) {
   if (solver == NULL || solver->symbolic == NULL || values == NULL) {
     return KLS_ERR_INVALID_ARGUMENT;
@@ -9685,6 +9737,11 @@ static int private_factor_body(kls_solver *solver, const double *values) {
                                               &solver->common);
       double numeric_factor_seconds =
         kls_now_seconds() - numeric_factor_start;
+      if (!had_numeric) {
+        solver->auto_scale_revisit = 0;
+      }
+      numeric_factor_seconds +=
+        kls_auto_scale_revisit(solver, numeric_values, had_numeric);
       if (initial_certified_unscaled_recovery_scale > 0) {
         const UF_long pivot_cap = solver->n / 64u + 16u;
         const int candidate_ok = solver->numeric != NULL &&

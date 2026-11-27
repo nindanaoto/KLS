@@ -2090,7 +2090,8 @@ static int kls_serial_factor(kls_solver *solver,
   const int preselect_max_scale =
     scaled_pivots_preferred && auto_scale_policy == 2;
   solver->common.scale = solver->options.scale == KLS_SCALE_AUTO
-    ? (preselect_max_scale ? 2 : -1) : solver->options.scale;
+    ? (preselect_max_scale || solver->auto_scale_revisit > 0 ? 2 : -1)
+    : solver->options.scale;
   solver->common.tol = solver->options.pivot_tolerance;
   solver->common.status = TRILINOS_KLU_OK;
   solver->common.numerical_rank = KLS_KLU_EMPTY;
