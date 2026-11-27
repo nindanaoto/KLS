@@ -538,6 +538,12 @@ struct kls_solver {
   int pts_build_deferred;   /* compact streams are ready; overlap the
                                solve-forest build with the first EGraph pass */
   int pts_ref_decision;     /* 0 untried, 1 adopted, -1 rejected */
+  double pts_build_seconds; /* measured cost of the last partition build */
+  int pts_rent_armed;       /* a full factor replaced an earlier pivot
+                               sequence since the last partition build */
+  int pts_rent_pending;     /* build withheld until this factor has served
+                               solves worth one build */
+  double pts_rent_paid;     /* serial solve seconds served meanwhile */
   double pts_ref_incumbent_seconds;
   double pts_ref_trial_seconds;   /* factor-time trial, charged once */
   int pts_ref_reaudit;      /* close first timing pair gets one warm re-audit */
@@ -2089,6 +2095,8 @@ static int kls_pts_try_refactor_timed(kls_solver *solver,
                                       UF_long *ok_out);
 static int kls_pts_start_deferred_build(kls_solver *solver,
                                         pthread_t *thread_out);
+static void kls_pts_rent_paid(kls_solver *solver, double seconds);
+static void kls_pts_try_build_timed(kls_solver *solver);
 static UF_long kls_parallel_lu_sort(kls_solver *solver);
 static void kls_update_factor_etree_stats(kls_solver *solver);
 static size_t kls_initial_block_lusize(const kls_solver *solver,
@@ -7937,6 +7945,7 @@ static void kls_invalidate_i32_solve(kls_solver *solver) {
   solver->plain_solve_choice = 0;
   /* PTS is built from these streams and retains offsets into them. */
   kls_pts_free(solver);
+  solver->pts_rent_pending = 0;
 }
 
 static void kls_numeric_replaced_invalidate(kls_solver *solver) {
@@ -9308,6 +9317,7 @@ static int private_factor_body(kls_solver *solver, const double *values) {
   }
 
   free_numeric(solver);
+  solver->pts_rent_armed = had_numeric;
   memset(&solver->snb_auto,0,sizeof(solver->snb_auto));
   solver->snb_auto_factor_seconds=0;
   int generic_nd_robust_scale = 0;
@@ -14887,6 +14897,9 @@ static int private_solve_body(kls_solver *solver,
   }
   if (!solver->in_solve_refinement) {
     solver->base_solve_seconds = kls_now_seconds() - start;
+    if (solver->pts_rent_pending) {
+      kls_pts_rent_paid(solver, solver->base_solve_seconds);
+    }
   }
   /* Iterative refinement recovers full double-precision accuracy from a
      reduced-accuracy factorization (such as nudged pivots) at

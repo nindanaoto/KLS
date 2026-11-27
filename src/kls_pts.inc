@@ -1017,6 +1017,34 @@ static void kls_pts_try_build(kls_solver *solver) {
   free(chunks);
 }
 
+/* The partition is a second representation of one pivot sequence.  A factor
+   that had to be pivoted again (a continuation or operating-point phase whose
+   values move by decades) discards it, and a build costs several serial
+   solves.  After the first build has shown what one costs, a later factor
+   that replaced an earlier pivot sequence therefore answers serially until
+   its solves have taken as long as a build would: no parallel solve can have
+   repaid the build sooner, and a factor replaced before that never pays for
+   a partition it would not have used. */
+static void kls_pts_try_build_timed(kls_solver *solver) {
+  const double start = kls_now_seconds();
+  kls_pts_try_build(solver);
+  solver->pts_build_seconds = kls_now_seconds() - start;
+}
+
+static void kls_pts_rent_paid(kls_solver *solver, double seconds) {
+  if (seconds > 0.0) {
+    solver->pts_rent_paid += seconds;
+  }
+  if (solver->pts_rent_paid < solver->pts_build_seconds) {
+    return;
+  }
+  solver->pts_rent_pending = 0;
+  if (solver->i32solve_state > 0 && solver->pts == NULL &&
+      solver->numeric != NULL && solver->symbolic != NULL) {
+    kls_pts_try_build_timed(solver);
+  }
+}
+
 static void *kls_pts_deferred_build_main(void *arg) {
   kls_pts_try_build((kls_solver *)arg);
   return NULL;

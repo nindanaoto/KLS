@@ -881,7 +881,14 @@ static int kls_i32_solve_ready(kls_solver *solver) {
     solver->pts_build_deferred = 1;
   } else {
     solver->pts_build_deferred = 0;
-    kls_pts_try_build(solver);
+    if (solver->pts_rent_armed && solver->pts_build_seconds > 0.0 &&
+        !small_vector_wide_streams) {
+      solver->pts_rent_armed = 0;
+      solver->pts_rent_pending = 1;
+      solver->pts_rent_paid = 0.0;
+      return 1;
+    }
+    kls_pts_try_build_timed(solver);
     if (small_vector_wide_streams &&
         (solver->pts == NULL || !solver->pts->streams_ordered)) {
       /* No partition came of it, so the mirror has nothing to offer this
