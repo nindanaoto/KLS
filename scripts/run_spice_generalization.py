@@ -300,6 +300,7 @@ def run(args):
         ('LD_', 'KLS_', 'OMP_', 'GOMP_', 'OPENBLAS_', 'APPTAINERENV_', 'ASAN_', 'UBSAN_', 'TSAN_'))}
     base_env.update(OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', XYCE_NO_TRACKING='1')
     rows = []
+    fresh = {}
     quiet = metadata['sealed']
 
     def execute(domain, cpus, case, count, trial, side, reference=None, attempt=0):
@@ -317,7 +318,24 @@ def run(args):
             solver, extra, overrides = next(c[side] for c in PEER_CONFIGS.values() if side in c)
         stage(case_root / case, dest, solver, count, args.license, extra,
               **staging.get(case, {}))
-        executable = binaries['baseline' if side == 'baseline' and 'baseline' in binaries else 'kls']
+        name = 'baseline' if side == 'baseline' and 'baseline' in binaries else 'kls'
+        # Byte-identical copies of one executable differ by up to 20% per solve on
+        # circuits of a few unknowns, and the difference stays with the file copy for
+        # as long as it is cached.  Every pass therefore runs a new copy, so the
+        # median over passes is not decided by one draw; all sides of a pass share it.
+        key = (domain, case, count, trial)
+        if fresh.get(name, (None,))[0] != key:
+            copy = frozen / f'{name}.run'
+            copy.unlink(missing_ok=True)
+            # Written through to storage before use: the first run on a copy that is
+            # still being written back is up to 40% slower.
+            with copy.open('wb') as stream:
+                stream.write(binaries[name].read_bytes())
+                stream.flush()
+                os.fsync(stream.fileno())
+            copy.chmod(0o755)
+            fresh[name] = (key, copy)
+        executable = fresh[name][1]
         cmd = ['taskset', '-c', cpus, 'apptainer', 'exec', '--bind', f'{args.workspace}:/work',
                '--bind', f'{args.workspace}:{args.workspace}', '--bind', '/tmp:/tmp',
                '--pwd', str(dest), str(args.image), str(executable), 'input.cir']
