@@ -101,11 +101,12 @@ static int kls_low_work_btf_prefers_native_solve(
    setup and avoid the compact kernel's per-column dispatch; retained-factor
    measurements on both sides of that crossover keep the cutoff conservative.
    The compact map itself uses signed 32-bit positions. */
-static int kls_low_work_single_block_policy_enabled(
-  const kls_solver *solver) {
+static int kls_low_work_single_block_work_class(
+  const kls_solver *solver, int row_scaled) {
   if (solver == NULL || solver->symbolic == NULL || solver->numeric == NULL ||
       solver->orientation != KLS_ORIENTATION_NORMAL ||
-      solver->common.scale > 0 || solver->numeric->Rs != NULL ||
+      (row_scaled ? (solver->common.scale <= 0 || solver->numeric->Rs == NULL)
+                  : (solver->common.scale > 0 || solver->numeric->Rs != NULL)) ||
       solver->n == 0u || solver->n > 4096u ||
       solver->nnz == 0u || solver->nnz > (UF_long)INT32_MAX ||
       solver->symbolic->nblocks != 1u ||
@@ -116,6 +117,11 @@ static int kls_low_work_single_block_policy_enabled(
   }
   return solver->symbolic->structural_rank == KLS_KLU_EMPTY ||
          solver->symbolic->structural_rank == solver->n;
+}
+
+static int kls_low_work_single_block_policy_enabled(
+  const kls_solver *solver) {
+  return kls_low_work_single_block_work_class(solver, 0);
 }
 
 /* A compact one-block factor just above the low-work KLU crossover can still

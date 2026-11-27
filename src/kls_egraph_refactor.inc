@@ -7701,6 +7701,14 @@ static int kls_mapped_refactor(kls_solver *solver,
     return -1;
   }
   const int scaled = solver->common.scale > 0;
+  if (scaled && !check_pivots &&
+      kls_low_work_single_block_work_class(solver, 1) &&
+      solver->numeric->Pnum != NULL && solver->numeric->Xwork != NULL) {
+    /* The compact one-block walk divides each gathered entry by its row
+       scale as it reads it, so a row-scaled factor of this work class runs
+       the same kernel as an unscaled one instead of the vendor walk. */
+    return kls_lean_single_block_map32_refactor(solver, numeric_values, 0);
+  }
   if (scaled) {
     if (solver->symbolic->nblocks == 1u ||
         solver->numeric->Rs == NULL || solver->numeric->Pnum == NULL ||

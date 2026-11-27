@@ -1427,7 +1427,22 @@ static UF_long kls_i32_solve(kls_solver *solver,
     }
   } else if (i16_ready) {
     const uint16_t *restrict p16 = solver->i16solve_pnum;
-    for (UF_long k = 0; k < n; ++k) {
+    /* The compact scaled walk keeps the scale of the factor that chose the
+       pivots, with its reciprocal.  While Rs is still that scale (compared,
+       not assumed: other executors rewrite Rs), multiply instead of paying a
+       division per row. */
+    const double *frozen = solver->refactor_scale_recip;
+    const double *rs_recip =
+      frozen != NULL && rhs_scale == NULL &&
+      memcmp(rs, frozen + 2u * n, (size_t)n * sizeof(*rs)) == 0
+        ? frozen + 3u * n : NULL;
+    if (rs_recip != NULL) {
+      for (UF_long k = 0; k < n; ++k) {
+        const double scaled_rhs = rhs[(UF_long)p16[k]] * rs_recip[k];
+        X[k] = isfinite(rs_recip[k]) ? scaled_rhs
+                                     : rhs[(UF_long)p16[k]] / rs[k];
+      }
+    } else for (UF_long k = 0; k < n; ++k) {
       const UF_long p = (UF_long)p16[k];
       X[k] = rhs[p] * (rhs_scale != NULL ? rhs_scale[p] : 1.0) / rs[k];
     }

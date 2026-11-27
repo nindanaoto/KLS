@@ -466,6 +466,9 @@ struct kls_solver {
   int32_t *refactor_row_idx32;
   int32_t *refactor_input_pos32;
   int32_t *refactor_input_oldrow32;
+  double *refactor_scale_recip; /* compact scaled walk: per input row the
+                                   reciprocal and the scale, then the scale
+                                   and its reciprocal in pivot order */
   int32_t *refactor_input_user_pos32;
   UF_long *refactor_scale_row_ptr;
   int32_t *refactor_scale_input_pos32;
@@ -2882,6 +2885,7 @@ static void free_refactor_map(kls_solver *solver) {
   KLS_FREE_AND_NULL(solver->refactor_row_idx32);
   KLS_FREE_AND_NULL(solver->refactor_input_pos32);
   KLS_FREE_AND_NULL(solver->refactor_input_oldrow32);
+  KLS_FREE_AND_NULL(solver->refactor_scale_recip);
   KLS_FREE_AND_NULL(solver->refactor_input_user_pos32);
   KLS_FREE_AND_NULL(solver->refactor_scale_row_ptr);
   KLS_FREE_AND_NULL(solver->refactor_scale_input_pos32);

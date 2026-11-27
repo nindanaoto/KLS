@@ -15695,11 +15695,42 @@ static int kls_lean_single_block_map32_refactor(kls_solver *solver,
   common->numerical_rank = KLS_KLU_EMPTY;
   common->singular_col = KLS_KLU_EMPTY;
   common->nrealloc = 0;
-  if (scaled && !fuse_transpose && !trilinos_klu_l_scale(
-        (UF_long)common->scale, solver->n, solver->col_ptr,
-        solver->row_idx, numeric_values, (double *)numeric->Rs, NULL,
-        common)) {
-    return 0;
+  /* A fixed-pivot elimination is indifferent to which positive row scale it
+     is given: the pivot order is already chosen, and the componentwise error
+     bound |L||U| of the walk is the same for every row scaling.  The scale
+     exists to choose pivots, which only a full factor does.  So the plain
+     (unfused) walk keeps the scale of the factor that chose these pivots
+     instead of sweeping every entry for new row magnitudes on each update:
+     Rs stays as that factor left it (pivot order), and its reciprocal by
+     input row is formed once.  The array is released with the refactor map,
+     that is, whenever a new factor replaces the pivot sequence. */
+  double *row_magnitude = NULL;
+  if (scaled && !fuse_transpose) {
+    if (numeric->Pinv == NULL) {
+      return -1;
+    }
+    if (solver->refactor_scale_recip == NULL) {
+      double *recip =
+        (double *)malloc(4u * (size_t)solver->n * sizeof(double));
+      if (recip == NULL) {
+        return -1;
+      }
+      for (UF_long row = 0; row < solver->n; ++row) {
+        const double magnitude = rs[numeric->Pinv[row]];
+        recip[solver->n + row] = magnitude;
+        recip[row] = 1.0 / magnitude;
+      }
+      memcpy(recip + 2u * solver->n, rs, (size_t)solver->n * sizeof(double));
+      for (UF_long k = 0; k < solver->n; ++k) {
+        recip[3u * solver->n + k] = 1.0 / rs[k];
+      }
+      solver->refactor_scale_recip = recip;
+    }
+    row_magnitude = solver->refactor_scale_recip + solver->n;
+    /* Another executor may have refreshed Rs since (the vendor walk does on
+       every update); the solve must read the scale this walk divides by. */
+    memcpy((double *)numeric->Rs, solver->refactor_scale_recip + 2u * solver->n,
+           (size_t)solver->n * sizeof(double));
   }
   double *scale_recip = scaled && fuse_transpose ? y + solver->n : NULL;
   if (scale_recip != NULL) {
@@ -15728,6 +15759,14 @@ static int kls_lean_single_block_map32_refactor(kls_solver *solver,
 #endif
   }
 
+  if (scaled && !fuse_transpose) {
+    /* One reciprocal per row, then a multiply per gathered entry: the walk
+       reads every entry once, and a division for each costs more than the
+       elimination it feeds.  A row whose reciprocal is not finite keeps the
+       division below. */
+    scale_recip = solver->refactor_scale_recip;
+  }
+
   const int leaf_batch = forest && kls_forest_leaf_begin(
     solver, numeric_values, rhs, scale_recip, y, diag_recip);
   if (leaf_batch) {
@@ -15750,7 +15789,9 @@ static int kls_lean_single_block_map32_refactor(kls_solver *solver,
         const UF_long oldrow = fuse_transpose ? (UF_long)map_row[p]
                                              : (UF_long)map_oldrow[p];
         value = scale_recip != NULL && isfinite(scale_recip[oldrow])
-          ? value * scale_recip[oldrow] : value / rs[oldrow];
+          ? value * scale_recip[oldrow]
+          : value / (row_magnitude != NULL ? row_magnitude[oldrow]
+                                           : rs[oldrow]);
       }
       if (forest) {
         const int32_t slot = solver->forest_input_slot[p];
@@ -15815,7 +15856,7 @@ static int kls_lean_single_block_map32_refactor(kls_solver *solver,
   if (diag_recip != NULL) {
     solver->i32solve_udiag_recip_fresh = 1;
   }
-  if (scaled && !fuse_transpose) {
+  if (scaled && !fuse_transpose && row_magnitude == NULL) {
     double *restrict numeric_rs = (double *)numeric->Rs;
     for (UF_long k = 0u; k < solver->n; ++k) {
       x[k] = numeric_rs[numeric->Pnum[k]];
