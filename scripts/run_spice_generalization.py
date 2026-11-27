@@ -327,13 +327,15 @@ def run(args):
         if fresh.get(name, (None,))[0] != key:
             copy = frozen / f'{name}.run'
             copy.unlink(missing_ok=True)
-            # Written through to storage before use: the first run on a copy that is
-            # still being written back is up to 40% slower.
+            # Written through to storage and read back before use: the first run on
+            # a new copy otherwise pays about 12 ms inside the linear-solve timer of
+            # whichever side runs first (measured; syncing alone does not remove it).
             with copy.open('wb') as stream:
                 stream.write(binaries[name].read_bytes())
                 stream.flush()
                 os.fsync(stream.fileno())
             copy.chmod(0o755)
+            copy.read_bytes()
             fresh[name] = (key, copy)
         executable = fresh[name][1]
         cmd = ['taskset', '-c', cpus, 'apptainer', 'exec', '--bind', f'{args.workspace}:/work',
