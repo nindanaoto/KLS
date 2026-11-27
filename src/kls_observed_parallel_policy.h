@@ -26,6 +26,20 @@ static double kls_observed_parallel_plausible_gain(double cycle,int crew,
   return saved>0?KLS_OBSERVED_PARALLEL_REALIZED_SHARE*saved/cycle:0;
 }
 
+/* The same estimate when the factor's own dependencies cap the speedup: no
+ * crew can finish sooner than the longest chain of columns that must follow
+ * one another, so at most `bound` (all work over the work on that chain)
+ * threads are ever busy at once. This is the ideal figure, without the
+ * realized share, and is only used to recognise a factor with nothing to
+ * gain at all. */
+static double kls_observed_parallel_ideal_saving(double cycle,int crew,
+    double dispatch,double bound) {
+  if(!(cycle>0) || !isfinite(cycle) || crew<2 || !(dispatch>0) ||
+      !isfinite(dispatch) || !(bound>0) || !isfinite(bound)) return 0;
+  const double width=bound<crew?bound:(double)crew;
+  const double saved=width>1?cycle*(1.0-1.0/width)-dispatch:0;
+  return saved>0?saved:0;
+}
 typedef struct {
   /* choice: 0 collecting, 1 sampling, 2 retained, -1 declined.
    * active: 1 speculative candidate, 2 mandatory incumbent restoration. */
@@ -69,6 +83,9 @@ typedef struct {
   /* Observed time at which a declined consultation may be asked again
      (see _decline below); zero when the decline is final. */
   double reopen;
+  /* Largest speedup the factor's dependency order allows (see
+     _ideal_saving); zero while unknown. */
+  double speedup;
 } kls_observed_parallel_state;
 
 /* The base allowance bounds what a consultation can cost a run it does not
@@ -155,6 +172,13 @@ static int kls_observed_parallel_start(kls_observed_parallel_state *g) {
   }
   const double cycle=0.5*v[3]+0.5*v[4];
   g->gain=kls_observed_parallel_plausible_gain(cycle,g->crew,g->dispatch);
+  /* A factor whose columns form (nearly) one chain cannot repay a crew
+     whatever the run length: decline for good instead of buying a trial. */
+  if(g->speedup>0 && g->crew>1 && g->dispatch>0 && cycle>0 && isfinite(cycle) &&
+      !(kls_observed_parallel_ideal_saving(cycle,g->crew,g->dispatch,
+                                           g->speedup)>0)) {
+    g->choice=-1;g->reopen=0;g->retry_pending=0;return 0;
+  }
   if(g->cycles<32 && !(g->gain>KLS_OBSERVED_PARALLEL_ALLOWANCE)) return 0;
   const double allowance=kls_observed_parallel_share(g)*
     kls_observed_parallel_seen(g);

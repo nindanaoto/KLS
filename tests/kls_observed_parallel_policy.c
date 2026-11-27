@@ -215,6 +215,23 @@ int main(void) {
     for(int i=0;i<1000;++i) kls_observed_parallel_wait(&f,1,1);
     assert(!kls_observed_parallel_due(&f) && f.total==10);
   }
+  {
+    /* A factor whose dependency order leaves nothing to run side by side is
+       declined for good, however long the run; one with room is not. */
+    assert(kls_observed_parallel_ideal_saving(1,8,0.075,1)==0);
+    assert(kls_observed_parallel_ideal_saving(1,8,0.075,1.05)==0);
+    assert(kls_observed_parallel_ideal_saving(1,8,0.075,2)==0.425);
+    assert(kls_observed_parallel_ideal_saving(1,8,0.075,100)==0.8);
+    assert(kls_observed_parallel_ideal_saving(1,8,0.075,0)==0);
+    kls_observed_parallel_state c={.crew=8,.dispatch=0.075,.speedup=1};
+    for(int i=0;i<8;++i) kls_observed_parallel_observe(&c,1,1,1);
+    assert(!kls_observed_parallel_start(&c) && c.choice==-1 && c.reopen==0);
+    for(int i=0;i<1000;++i) kls_observed_parallel_wait(&c,1,1);
+    assert(!kls_observed_parallel_due(&c));
+    kls_observed_parallel_state w={.crew=8,.dispatch=0.075,.speedup=3};
+    for(int i=0;i<10;++i) kls_observed_parallel_observe(&w,1,1,1);
+    assert(kls_observed_parallel_start(&w) && w.gain==0.4);
+  }
   g=(kls_observed_parallel_state){0};
   for(int i=0;i<32;++i) kls_observed_parallel_observe(&g,1,1,i==0?10000:1);
   assert(kls_observed_parallel_start(&g) && g.cycle==1);

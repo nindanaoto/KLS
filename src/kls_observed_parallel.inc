@@ -54,6 +54,51 @@ static double kls_observed_parallel_startup(void) {
   return ns?(double)ns*1e-9:KLS_OBSERVED_PARALLEL_STARTUP_SECONDS;
 }
 
+/* All refactor work over the work on the longest chain of updates that must
+   follow one another, from the retained factor's U pattern and with the same
+   per-column work the schedule uses. A column is finished one step after the
+   last of its updates, and an update by column j can start once j is
+   finished; updates of one column by different columns are counted as free
+   to overlap, which a pipelined engine approaches and which keeps this an
+   upper bound. Blocks are independent of one another. Zero when
+   unavailable. */
+static double kls_observed_parallel_dependency_speedup(const kls_solver *s) {
+  if(!s || !s->symbolic || !s->numeric || !s->symbolic->R ||
+      !s->numeric->LUbx || !s->numeric->Uip || !s->numeric->Ulen ||
+      !s->numeric->Llen || !s->n) return 0;
+  double *path=(double *)malloc((size_t)s->n*sizeof(*path));
+  if(!path) return 0;
+  double total=0,longest=0;
+  for(UF_long block=0;block<s->symbolic->nblocks;++block) {
+    const UF_long k1=s->symbolic->R[block],k2=s->symbolic->R[block+1u];
+    if(k1>k2 || k2>s->n) {free(path);return 0;}
+    const UF_long nk=k2-k1;
+    if(nk<=1u) {
+      if(nk==1u) {total+=1.0;if(longest<1.0) longest=1.0;}
+      continue;
+    }
+    double *lu=(double *)s->numeric->LUbx[block];
+    if(!lu) {free(path);return 0;}
+    const UF_long *uip=s->numeric->Uip+k1,*ulen=s->numeric->Ulen+k1;
+    for(UF_long k=0;k<nk;++k) {
+      UF_long *ui=NULL;double *ux=NULL;UF_long len=0;
+      kls_klu_get_pointer(lu,uip,ulen,k,&ui,&ux,&len);
+      double work=1.0,before=0;
+      for(UF_long p=0;p<len;++p) {
+        const UF_long dep=ui[p];
+        if(dep>=k) {free(path);return 0;}
+        const double step=1.0+(double)s->numeric->Llen[k1+dep];
+        if(path[k1+dep]+step>before) before=path[k1+dep]+step;
+        work+=step;
+      }
+      path[k1+k]=before+1.0;total+=work;
+      if(path[k1+k]>longest) longest=path[k1+k];
+    }
+  }
+  free(path);
+  return longest>0 && isfinite(total)?total/longest:0;
+}
+
 typedef struct {
   unsigned epoch;
   int observed,changed,sampled,candidate_ok,timed_out;
@@ -104,6 +149,13 @@ static kls_observed_parallel_call kls_observed_parallel_before(kls_solver *s,
     if(!call.changed || !kls_observed_parallel_reopen(g)) return call;
   }
   call.observed=1;
+  if(call.changed && !g->choice && g->cycles>=8 && !(g->speedup>0)) {
+    /* One pass over the factor pattern, paid from the same allowance. */
+    const double begin=kls_now_seconds();
+    g->speedup=kls_observed_parallel_dependency_speedup(s);
+    if(!(g->speedup>0)) g->speedup=(double)g->crew;
+    g->spent+=kls_now_seconds()-begin;
+  }
   if(!call.changed || !kls_observed_parallel_start(g)) return call;
   /* A process-level engine override is an explicit policy. Collection may
      precede the funding threshold, but no competing consultation starts. */
