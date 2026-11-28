@@ -1597,9 +1597,17 @@ typedef struct kls_egraph_refactor_shared {
   long dense_help_epoch_seq;   /* owner-lock protected session counter */
   double trial_deadline_seconds;   /* 0 = disarmed; wall deadline */
   _Atomic int trial_deadline_hit;
+  /* Every column kernel reads the two fields below once per dependency.
+     They are constant during a job, so keep them a full cache line away
+     from the counters the crew writes while it runs (the help counters
+     above, the claim cursor below); sharing a line with either makes each
+     of those reads wait for the line to come back from another core. */
+  char pipeline_done_guard_before[64];
   atomic_uint *pipeline_done;
   unsigned int pipeline_generation;
+  char pipeline_done_guard_after[64];
   atomic_ulong next_pipeline_pos;
+  char pipeline_pos_guard_after[64];
 
   int btf_scalar_run_exec;
 
@@ -1666,7 +1674,9 @@ typedef struct kls_egraph_refactor_shared {
      resident worker publishes into its own slot; worker zero then releases
      the generation.  This avoids a contended read-modify-write cache line
      between small cluster levels while retaining the pthread fallback. */
+  char cluster_barrier_guard_before[64];
   atomic_uint cluster_barrier_generation;
+  char cluster_barrier_guard_after[64];
   int use_spin_cluster_barrier;
   /* Low-work single-block factors favor scalar dependency consumption. Keep
      the selected run table in dispatch state so the
