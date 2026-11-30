@@ -144,8 +144,18 @@ static void exercise_dedicated(int family,int threads) {
   assert(!s->componentwise_work && !s->componentwise_work_context);
   s->componentwise_team_declined=0;
   kls_componentwise_plan_reset(s->componentwise_plan);
+  /* A measured full factor cheaper than starting a crew keeps the
+   * certificate on the calling thread: no team, no timing trial. */
+  s->numeric_full_factor_seconds=KLS_OBSERVED_PARALLEL_STARTUP_SECONDS/2;
+  assert(kls_solve(s,1,initial,0,x,0)==KLS_OK);
+  for(int i=0;i<4;++i) assert(x[i]==1);
+  assert(!s->componentwise_team);
+  kls_componentwise_plan_reset(s->componentwise_plan);
   for(int generation=0;generation<4;++generation) {
     a[0]=2+generation;assert(kls_refactor(s,a)==KLS_OK);
+    /* The team itself is exercised with the factor time unmeasured, so
+     * its coverage does not depend on how fast this machine factors. */
+    s->numeric_full_factor_seconds=0;
     /* Supply only a certificate team, independently of numerical tuning. */
     destroy_refactor_pool(s);destroy_egraph_refactor_pool(s);
     for(int tr=0;tr<2;++tr) {

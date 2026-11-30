@@ -14034,6 +14034,14 @@ static int private_componentwise_finish(kls_solver *s,int transpose,int64_t nrhs
       const int one_off=s->observed_parallel.active==1 &&
         s->accuracy_policy==KLS_ACCURACY_APPLICATION_MANAGED;
       if(one_off) certificate_threads=1;
+      /* The certificate is one pass over the rows, cheaper than the full
+       * factor whose time was measured. When starting a crew is expected to
+       * cost more than that whole factor, no certificate team can repay
+       * itself, and even its timing trial would pay for the start. A
+       * numerical team that already exists is paid for and is still used. */
+      const int crew_cannot_repay=s->numeric_full_factor_seconds>0.0 &&
+        s->numeric_full_factor_seconds<KLS_OBSERVED_PARALLEL_STARTUP_SECONDS;
+      if(crew_cannot_repay) certificate_threads=1;
       const int owned_threads=s->options.threads>1 && !one_off?
         private_componentwise_pool_threads(s):0;
       if(certificate_threads==1 && s->componentwise_team) {
