@@ -5917,6 +5917,20 @@ KLS_REPLAY_TEXT static int kls_build_lean_btf_off_map(kls_solver *solver,
   return 1;
 }
 
+/* The off-diagonal gather plan is built once.  Answer the recurring "is it
+   there" question at the call site: on factors of a few unknowns the two
+   out-of-line calls cost as much as the gather they prepare. */
+static KLS_ALWAYS_INLINE int kls_lean_btf_off_map_ready(kls_solver *solver,
+                                                        int direct_user_values) {
+  const uint32_t *map = direct_user_values ? solver->lean_btf_off_user_pos
+                                           : solver->lean_btf_off_input_pos;
+  const uint32_t *runs = direct_user_values ? solver->lean_btf_off_user_runs
+                                            : solver->lean_btf_off_input_runs;
+  if (map != NULL && solver->numeric != NULL && solver->numeric->Offp != NULL &&
+      (runs != NULL || solver->numeric->Offp[solver->n] == 0)) return 1;
+  return kls_build_lean_btf_off_map(solver, direct_user_values);
+}
+
 /* Lean fixed-pivot BTF walk for compact, unscaled map32 numerics.  The
    generic block worker has to consult optional snode/padded consumers at
    every dependency and divides every L entry by the same pivot.  On very
@@ -5962,7 +5976,7 @@ static int kls_native_btf_map32_refactor(kls_solver *solver,
   double *restrict offx = (double *)numeric->Offx;
   double *restrict udiag = (double *)numeric->Udiag;
   double *restrict x = (double *)numeric->Xwork;
-  if (!kls_build_lean_btf_off_map(solver, direct_user_values)) {
+  if (!kls_lean_btf_off_map_ready(solver, direct_user_values)) {
     return -1;
   }
   const uint32_t *restrict off_input = direct_user_values
@@ -6161,7 +6175,7 @@ static int kls_compact_btf_plain_refactor(kls_solver *solver,
   double *restrict offx = (double *)numeric->Offx;
   double *restrict udiag = (double *)numeric->Udiag;
   double *restrict x = (double *)numeric->Xwork;
-  if (!kls_build_lean_btf_off_map(solver, direct_user_values)) {
+  if (!kls_lean_btf_off_map_ready(solver, direct_user_values)) {
     return -1;
   }
   const uint32_t *restrict off_input = direct_user_values
@@ -6363,7 +6377,7 @@ KLS_REPLAY_TEXT static int kls_compact_btf_map32_refactor(kls_solver *solver,
   double *restrict offx = (double *)numeric->Offx;
   double *restrict udiag = (double *)numeric->Udiag;
   double *restrict x = (double *)numeric->Xwork;
-  if (!kls_build_lean_btf_off_map(solver, direct_user_values)) {
+  if (!kls_lean_btf_off_map_ready(solver, direct_user_values)) {
     return -1;
   }
   const uint32_t *restrict off_input = direct_user_values
@@ -8238,6 +8252,19 @@ KLS_REPLAY_TEXT static int private_all_finite(const double *v,size_t count) {
    waits for them to reach the cache; this loop reads each element the way
    it was written. (The early exit keeps the compiler from turning it back
    into wide loads.) */
+/* The replayed call's snapshot copy.  A library copy is tuned for long
+   buffers and is reached through a call; the replayed systems hold a handful
+   of values, where that entry costs more than the words moved.  The loop is
+   kept as a loop so it stays in the replay text. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+#endif
+KLS_REPLAY_TEXT static void private_replay_copy(double *restrict to,
+                                                const double *restrict from,
+                                                size_t count) {
+  for(size_t i=0;i<count;++i) to[i]=from[i];
+}
+
 KLS_REPLAY_TEXT static int private_fresh_finite(const double *v,size_t count) {
   const uint64_t exponent=UINT64_C(0x7ff0000000000000);
   for(size_t i=0;i<count;++i) {
@@ -16597,10 +16624,10 @@ KLS_REPLAY_TEXT static int kls_fast_lane_call(kls_solver *s,const double *values
     goto decline;
   s->private_cold_deadline=0;
   /* The state a full call leaves behind for this route. */
-  if(values!=a->values) memcpy(a->values,values,nnz*sizeof(double));
+  if(values!=a->values) private_replay_copy(a->values,values,nnz);
   if(s->solve_refine_values && s->solve_refine_values!=values &&
      kls_solve_refine_values_read(s))
-    memcpy(s->solve_refine_values,values,nnz*sizeof(double));
+    private_replay_copy(s->solve_refine_values,values,nnz);
   s->refactor_input_snapshot_valid=0;
   s->solve_contract_verified=0;
   s->verified_rhs_valid=0;
