@@ -1,0 +1,526 @@
+{
+  "schema": 2,
+  "purpose": "Third sealed SPICE set; membership decided from KLU reference runs only",
+  "regression_commit": "59a5f3f40e4a053d1a95fe31ee3d351fa74b7b89",
+  "tuning_cases": [
+    "PDE_2D_BJT/invertbjt.cir",
+    "MOS13_IC/invert50_mos1.cir",
+    "CircuitSim90/MOS2_LARGE/mem_plus.cir",
+    "CircuitSim90/MOS2/mux8.cir",
+    "CircuitSim90/MOS2_LARGE/dac.cir",
+    "NEURON/rallpack3.cir",
+    "CircuitSim90/MOS2_LARGE/ram2k.cir"
+  ],
+  "seen_manifest": "spice_holdout_manifest.json",
+  "excluded_manifests": [
+    "spice_sealed2_manifest.json",
+    "spice_dev3_manifest.json"
+  ],
+  "excluded_directories": [
+    "Certification_Tests/BUG_846",
+    "PDE_1D_BJT"
+  ],
+  "min_linear_seconds": 0.05,
+  "extend_from": 0.003,
+  "max_tran_scale": 64,
+  "per_directory": 1,
+  "stability": {
+    "reltol_factors": [
+      0.99,
+      1.01
+    ],
+    "step_ratio": 1.25
+  },
+  "considered": 1034,
+  "measured": 95,
+  "timed": 74,
+  "eligible": 71,
+  "cases": [
+    {
+      "case": "4049OSC/4049osc.cir",
+      "sha256": "17213048661e53c9922a071ebb1aa9f55f672e77ed91cf696cbc4588be973923",
+      "status": "ran",
+      "wall_seconds": 1.1909258179366589,
+      "klu_linear_seconds": 0.085104,
+      "successful_steps": 53808,
+      "failed_steps": 440,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 13,
+      "stability_steps": [
+        53964,
+        53549
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "B4SOI_450/invert_b4soi_4.5.cir",
+      "sha256": "3078aed87cc984c8ad26d9b2572d741fc2296e7aca701aad42a53cea8b619d4e",
+      "status": "ran",
+      "wall_seconds": 1.0732864728197455,
+      "klu_linear_seconds": 0.0946441,
+      "successful_steps": 16132,
+      "failed_steps": 1327,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 19,
+      "stability_steps": [
+        16138,
+        16133
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "B4SOI_461/invert_b4soi.cir",
+      "sha256": "b33c7014f5f53c47a60161e8710224aa373ab6c3dc452bde6ed6a6954b9de256",
+      "status": "ran",
+      "wall_seconds": 1.1267117399256676,
+      "klu_linear_seconds": 0.0894949,
+      "successful_steps": 15283,
+      "failed_steps": 1257,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 18,
+      "stability_steps": [
+        15289,
+        15284
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "BSIM6/inverter_transient_xyce.cir",
+      "sha256": "60bea3de57eb09b676c94e733cbf686219c5cb5e0e43abf1a803301553630a76",
+      "status": "ran",
+      "wall_seconds": 1.9537792259361595,
+      "klu_linear_seconds": 0.103361,
+      "successful_steps": 13916,
+      "failed_steps": 1826,
+      "ill_posed": false,
+      "companions": true,
+      "tran_scale": 15,
+      "stability_steps": [
+        14328,
+        13955
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "BSIMCMG_111/inverter_transient.cir",
+      "sha256": "e6d3bf9c754f303c23654501bffc3a04354b3d9f418b52b9477c23be73e3e363",
+      "status": "ran",
+      "wall_seconds": 3.865002457983792,
+      "klu_linear_seconds": 0.0955701,
+      "successful_steps": 32027,
+      "failed_steps": 3886,
+      "ill_posed": false,
+      "companions": true,
+      "tran_scale": 21,
+      "stability_steps": [
+        33169,
+        32484
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "BSRC/Bsrc_C1.cir",
+      "sha256": "10672adebe80b9ac067694e08710ec71b413ec65b67332de636577b7995e3f79",
+      "status": "ran",
+      "wall_seconds": 1.147320264019072,
+      "klu_linear_seconds": 0.0951872,
+      "successful_steps": 55286,
+      "failed_steps": 7110,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 24,
+      "stability_steps": [
+        54694,
+        52547
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "BUG_237/Bug_237_A2.cir",
+      "sha256": "a45d10e5493281a417045a04dc00d3e9ae30037852aed8e341ea3b3e96c2145d",
+      "status": "ran",
+      "wall_seconds": 1.0733588389120996,
+      "klu_linear_seconds": 0.0919435,
+      "successful_steps": 29306,
+      "failed_steps": 3069,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 28,
+      "stability_steps": [
+        30143,
+        30421
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "Certification_Tests/BUG_1692/bug_1692_0.cir",
+      "sha256": "b80062cc4bde8d3075497dc0677795cefd1511fa844e664e3bd27457a9a9261e",
+      "status": "ran",
+      "wall_seconds": 1.0311005860567093,
+      "klu_linear_seconds": 0.102917,
+      "successful_steps": 31560,
+      "failed_steps": 3107,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 24,
+      "stability_steps": [
+        30604,
+        31560
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "Certification_Tests/BUG_318/bug_318.cir",
+      "sha256": "7411fdeea19a36a9f837ae5d300a255d9f0e09dda02f134ab6d54cd94174124b",
+      "status": "ran",
+      "wall_seconds": 0.5731308590620756,
+      "klu_linear_seconds": 0.0907702,
+      "successful_steps": 5639,
+      "failed_steps": 394,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 14,
+      "stability_steps": [
+        5687,
+        5591
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "Certification_Tests/BUG_518_SON/bug518.cir",
+      "sha256": "961248bd0930424f311be6434dffc2145c0716fbb8673554f8a32d29fcdfb69e",
+      "status": "ran",
+      "wall_seconds": 1.1733351428993046,
+      "klu_linear_seconds": 0.101011,
+      "successful_steps": 51778,
+      "failed_steps": 1712,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 18,
+      "stability_steps": [
+        52326,
+        51654
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "Certification_Tests/BUG_702/precedence.cir",
+      "sha256": "2242957690a881fee2032c0f6db161db1e638daca0769efa961950ead830e007",
+      "status": "ran",
+      "wall_seconds": 1.0394130379427224,
+      "klu_linear_seconds": 0.095125,
+      "successful_steps": 22009,
+      "failed_steps": 1437,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 24,
+      "stability_steps": [
+        22008,
+        21053
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "Certification_Tests/ISSUE_267/test_b3soi_inv0.cir",
+      "sha256": "e98c16b2368abd463bd94fafbc426b7df65a058ab342f43222a647aa5ca2b349",
+      "status": "ran",
+      "wall_seconds": 1.0312316741328686,
+      "klu_linear_seconds": 0.104475,
+      "successful_steps": 30460,
+      "failed_steps": 2587,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 20,
+      "stability_steps": [
+        31057,
+        30460
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "Certification_Tests/ISSUE_494/test_b3soi_inv4.cir",
+      "sha256": "72e2396dbf676e2124a598f0aca38f9ce81a7b3e54e48f6e4d3acfaf60c5ba5a",
+      "status": "ran",
+      "wall_seconds": 0.9734752499498427,
+      "klu_linear_seconds": 0.100124,
+      "successful_steps": 28930,
+      "failed_steps": 2457,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 19,
+      "stability_steps": [
+        29498,
+        28931
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "INIT_CONDS/inv1xIC.cir",
+      "sha256": "b929578b4090bc63311827e613a386771072ebc1ae06d316e4354d9054af73c2",
+      "status": "ran",
+      "wall_seconds": 0.9983018289785832,
+      "klu_linear_seconds": 0.0958447,
+      "successful_steps": 22928,
+      "failed_steps": 1497,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 25,
+      "stability_steps": [
+        22927,
+        21932
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "MCNC_BJT_LATCH/latch.cir",
+      "sha256": "41622f75dcc9297915a1b0614ad27cfe19850cb4e19817f02a8914644e4d6382",
+      "status": "ran",
+      "wall_seconds": 0.5960837039165199,
+      "klu_linear_seconds": 0.0906513,
+      "successful_steps": 8849,
+      "failed_steps": 453,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 30,
+      "stability_steps": [
+        8739,
+        8959
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "MEASURE/FreqTestFromTo.cir",
+      "sha256": "c03d3b97be30a5f01b9c96c12d2d29e4294a7c01bae744901566e3a91ac7c3ce",
+      "status": "ran",
+      "wall_seconds": 1.4839024499524385,
+      "klu_linear_seconds": 0.0993912,
+      "successful_steps": 94534,
+      "failed_steps": 7494,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 18,
+      "stability_steps": [
+        94534,
+        94534
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "MOSFET_ParamAliases/invert1_alt.cir",
+      "sha256": "059f73d7dc3bcc5b5b05698a50d9356c4dcd39eec05b0f2996906111a9d496bb",
+      "status": "ran",
+      "wall_seconds": 0.9395883311517537,
+      "klu_linear_seconds": 0.0996611,
+      "successful_steps": 29993,
+      "failed_steps": 2514,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 18,
+      "stability_steps": [
+        29809,
+        29632
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "MPDE/FORCED_OSCILLATOR/forced_oscillator.cir",
+      "sha256": "9d6cd8afe274e3a3723c74cb8566774fcb3c936ff4d79fa18ed0a31ee36c5356",
+      "status": "ran",
+      "wall_seconds": 0.7813715611118823,
+      "klu_linear_seconds": 0.088793,
+      "successful_steps": 17638,
+      "failed_steps": 1524,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 14,
+      "stability_steps": [
+        17817,
+        17835
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "POWERNODE/sixNode.cir",
+      "sha256": "ac566527877e93288e64eb9b47d9277bdc904953b8b9f9694e7237ac937cbff9",
+      "status": "ran",
+      "wall_seconds": 0.7395728959236294,
+      "klu_linear_seconds": 0.106154,
+      "successful_steps": 11711,
+      "failed_steps": 1249,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 28,
+      "stability_steps": [
+        11743,
+        11710
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "PSP102/invert_psp.cir",
+      "sha256": "d2593e80ae98a6a2079cfab2bfa5396b57ed56a153cf969c84ed28b5ac8b4564",
+      "status": "ran",
+      "wall_seconds": 1.607278331182897,
+      "klu_linear_seconds": 0.095201,
+      "successful_steps": 50441,
+      "failed_steps": 3824,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 24,
+      "stability_steps": [
+        48290,
+        46856
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "PSP103/invert_psp_testDTA2.cir",
+      "sha256": "35522d727d3573e7353132eb19f4cc8887934abb3997bd66634824e79bb57dad",
+      "status": "ran",
+      "wall_seconds": 1.6976532409898937,
+      "klu_linear_seconds": 0.0990334,
+      "successful_steps": 53579,
+      "failed_steps": 3906,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 28,
+      "stability_steps": [
+        53858,
+        53579
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "REDUND_REMOVE/gnd_subckt.cir",
+      "sha256": "9ca3fdd6112d9c6d96a4d717ec2d8e550a909cebc0e1e4c424568fe0052260bd",
+      "status": "ran",
+      "wall_seconds": 0.939059603959322,
+      "klu_linear_seconds": 0.111181,
+      "successful_steps": 27960,
+      "failed_steps": 2094,
+      "ill_posed": false,
+      "companions": true,
+      "tran_scale": 15,
+      "stability_steps": [
+        28856,
+        27659
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "SANDLER28/sandler28.cir",
+      "sha256": "c93ff25b878786efbd8df3ab5f740147158be1262fecf7bb85aaf26e7c600acd",
+      "status": "ran",
+      "wall_seconds": 0.6474605491384864,
+      "klu_linear_seconds": 0.097513,
+      "successful_steps": 6041,
+      "failed_steps": 423,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 15,
+      "stability_steps": [
+        6093,
+        5833
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "SUBCKT/subckt_a5.cir",
+      "sha256": "f049c0b71249a0730bfd2925107c311812419e3f806462218028942e0d0e0836",
+      "status": "ran",
+      "wall_seconds": 1.0440864800475538,
+      "klu_linear_seconds": 0.103083,
+      "successful_steps": 26100,
+      "failed_steps": 1954,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 14,
+      "stability_steps": [
+        26936,
+        25818
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "TR_TRAN/tran.cir",
+      "sha256": "eea770722f5ce9986e5b7ae475913a83383a65eb1cb9a4ed3f67e9d64f5ee123",
+      "status": "ran",
+      "wall_seconds": 1.248337510973215,
+      "klu_linear_seconds": 0.101476,
+      "successful_steps": 28264,
+      "failed_steps": 3504,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 22,
+      "stability_steps": [
+        27607,
+        28702
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "VERILOG_MODEL_BINNING/invert_psp102.cir",
+      "sha256": "bc6bb75b0a4172d16a618f57c17c903744c15966e4dbb9dcc15986eafc1e7a13",
+      "status": "ran",
+      "wall_seconds": 1.6404370870441198,
+      "klu_linear_seconds": 0.0958083,
+      "successful_steps": 50441,
+      "failed_steps": 3824,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 24,
+      "stability_steps": [
+        48290,
+        46856
+      ],
+      "unstable": false,
+      "split": "holdout"
+    },
+    {
+      "case": "WAMPDE/invert1.cir",
+      "sha256": "b0a39341f40d68203f0fee5203ec9917af3697117c4de6137ff5fd829b8eb42f",
+      "status": "ran",
+      "wall_seconds": 1.3525673430413008,
+      "klu_linear_seconds": 0.109845,
+      "successful_steps": 58490,
+      "failed_steps": 2115,
+      "ill_posed": false,
+      "companions": false,
+      "tran_scale": 18,
+      "stability_steps": [
+        59205,
+        57800
+      ],
+      "unstable": false,
+      "split": "holdout"
+    }
+  ]
+}

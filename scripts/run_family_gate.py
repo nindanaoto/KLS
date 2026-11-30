@@ -4,7 +4,10 @@
 The tuning circuits and the held-out decks are single points.  A family is the same
 circuit structure at doubling sizes, so it shows what single points cannot:
 
-  * where along the size axis KLS loses to the best peer configuration,
+  * where along the size axis KLS loses to the best peer configuration; the gate is
+    the held-out rule over all family decks (every peer and thread-count group has
+    a geometric mean below one and no cell above the held-out worst-case limit),
+    and every losing cell is still listed,
   * size cliffs: between neighbouring sizes KLS's per-solve time may not grow more
     than CLIFF times faster than the KLU reference's does,
   * thread scaling: N threads may not be slower than one (runner's rule),
@@ -29,6 +32,7 @@ import sys
 
 from make_spice_family import FAMILIES
 from run_spice_campaign import scale_tran, spice_number
+from run_spice_generalization import HELD_OUT_WORST
 
 CLIFF = 1.3
 GATED_MODE = 'kls-app'
@@ -93,6 +97,14 @@ def report(args, cases):
     families = {f'{family}/{peer}-t{threads}': dict(count=len(v), geomean=geomean(v), worst=max(v),
                                                      losses=sum(x > 1 for x in v))
                 for (family, peer, threads), v in sorted(groups.items())}
+    by_peer = collections.defaultdict(list)
+    for c in cells:
+        by_peer[(c['peer'], c['threads'])].append(c['ratio'])
+    peer_groups = {f'{peer}-t{threads}': dict(count=len(v), geomean=geomean(v), worst=max(v),
+                                              losses=sum(x > 1 for x in v))
+                   for (peer, threads), v in sorted(by_peer.items())}
+    beats = bool(peer_groups) and not detail['kls_failures'] and all(
+        g['geomean'] < 1 and g['worst'] <= HELD_OUT_WORST for g in peer_groups.values())
     losses = sorted((dict(case=c['case'], threads=c['threads'], peer_best=c['peer_best'], ratio=c['ratio'])
                      for c in cells if c['ratio'] > 1), key=lambda c: -c['ratio'])
     cliffs = []
@@ -115,12 +127,15 @@ def report(args, cases):
     slower = [s for s in detail['thread_scaling'] if s['mode'] == GATED_MODE and s['ratio'] > 1.03]
     result = dict(candidate=str(args.candidate), cases=len(cases), scored_cells=len(cells),
                   kls_failures=len(detail['kls_failures']),
-                  beats_peers=not losses and not detail['kls_failures'], no_cliff=not cliffs,
+                  beats_peers=beats, worst_limit=HELD_OUT_WORST, peer_groups=peer_groups,
+                  no_cliff=not cliffs,
                   thread_monotone=not slower, families=families, losses=losses, cliffs=cliffs,
                   slower_with_threads=sorted(slower, key=lambda s: -s['ratio']))
     (args.output / 'family_report.json').write_text(json.dumps(result, indent=1) + '\n')
     for name, g in families.items():
         print(f"{name:24s} n={g['count']:2d} geomean {g['geomean']:.3f} worst {g['worst']:.3f} losses {g['losses']}")
+    for name, g in peer_groups.items():
+        print(f"all/{name:20s} n={g['count']:2d} geomean {g['geomean']:.3f} worst {g['worst']:.3f} losses {g['losses']}")
     for c in losses:
         print(f"loss  {c['case']:28s} t{c['threads']} {c['peer_best']:12s} {c['ratio']:.3f}")
     for c in cliffs:

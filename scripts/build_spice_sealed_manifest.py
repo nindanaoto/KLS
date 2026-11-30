@@ -42,6 +42,13 @@ def main():
     p.add_argument('--per-directory', type=int, default=2)
     p.add_argument('--jobs', type=int, default=4)
     p.add_argument('--cpus', help='taskset list for the reference runs')
+    p.add_argument('--exclude-manifest', type=Path, action='append', default=[],
+                   help='Earlier set whose decks, and every deck beside them, are left out (repeatable)')
+    p.add_argument('--exclude-directory', action='append', default=[],
+                   help='Netlists-relative directory that has been inspected (repeatable)')
+    p.add_argument('--max-tran-scale', type=int, default=MAX_TRAN_SCALE)
+    p.add_argument('--purpose',
+                   default='Second sealed SPICE set; membership decided from KLU reference runs only')
     args = p.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
     root = args.regression / 'Netlists'
@@ -49,6 +56,11 @@ def main():
     used = set(CASES) | {c['case'] for c in seen['cases']}
     inspected = {str(Path(c).parent) for c in CASES} | {
         str(Path(c['case']).parent) for c in seen['cases'] if c['split'] == 'dev'}
+    for path in args.exclude_manifest:
+        earlier = json.loads(path.read_text())['cases']
+        used |= {c['case'] for c in earlier}
+        inspected |= {str(Path(c['case']).parent) for c in earlier}
+    inspected |= set(args.exclude_directory)
 
     def fresh(case):
         return case not in used and str(Path(case).parent) not in inspected
@@ -81,7 +93,7 @@ def main():
             continue
         scale = 1 if r['klu_linear_seconds'] >= args.min_linear_seconds else math.ceil(
             2 * args.min_linear_seconds / r['klu_linear_seconds'])
-        if scale <= MAX_TRAN_SCALE:
+        if scale <= args.max_tran_scale:
             plan[case] = dict(companions=r['companions'], tran_scale=scale)
     scaled = [c for c, s in plan.items() if s['tran_scale'] != 1]
     run_all([f'scaled|{c}' for c in scaled], lambda key: screen(args, key.split('|', 1)[1],
@@ -108,12 +120,14 @@ def main():
     kept.sort(key=lambda r: r['case'])
     manifest = dict(
         schema=2,
-        purpose='Second sealed SPICE set; membership decided from KLU reference runs only',
+        purpose=args.purpose,
         regression_commit=subprocess.check_output(
             ['git', '-C', str(args.regression), 'rev-parse', 'HEAD'], text=True).strip(),
         tuning_cases=list(CASES), seen_manifest=args.seen_manifest.name,
+        excluded_manifests=[path.name for path in args.exclude_manifest],
+        excluded_directories=sorted(args.exclude_directory),
         min_linear_seconds=args.min_linear_seconds, extend_from=args.extend_from,
-        max_tran_scale=MAX_TRAN_SCALE, per_directory=args.per_directory,
+        max_tran_scale=args.max_tran_scale, per_directory=args.per_directory,
         stability=dict(reltol_factors=STABILITY_FACTORS, step_ratio=STABILITY_STEP_RATIO),
         considered=len(first), measured=len(plan), timed=len(timed), eligible=len(eligible), cases=kept)
     args.output.write_text(json.dumps(manifest, indent=2) + '\n')
