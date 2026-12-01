@@ -16208,7 +16208,10 @@ KLS_REPLAY_TEXT static int kls_solve_pack_run(kls_solver *s,const double *b,doub
    replays one full solve does and re-arms only if it takes the same walk.
    Anything irregular declines before the answer is published and the full
    solve handles the same arguments. Returns 1 when it produced the answer. */
-KLS_REPLAY_TEXT static int kls_solve_lane_call(kls_solver *s,const double *b,double *x) {
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+KLS_REPLAY_TEXT static int kls_solve_lane_general(kls_solver *s,const double *b,double *x) {
   if(!s->solve_lane_budget) {
     s->solve_lane_armed=0;s->solve_lane_streak=KLS_FAST_LANE_STREAK-1;
     return 0;
@@ -16284,6 +16287,35 @@ answered:
 decline:
   s->solve_lane_armed=0;s->solve_lane_streak=0;
   return 0;
+}
+
+/* The settled case of the replay above, a current packed image, kept small
+   enough to sit in the public solve's own frame; everything else, and every
+   decline, is the general replay's. The guards are the same ones. */
+static KLS_ALWAYS_INLINE int kls_solve_lane_call(kls_solver *s,const double *b,double *x) {
+  if(s->solve_pack_state!=2 || !s->solve_lane_budget || !b || !x ||
+     !s->numeric || !s->symbolic || !s->private_original_valid ||
+     s->private_caller_depth || s->private_numeric_depth ||
+     s->private_solve_depth || s->caller_frame_busy ||
+     s->in_solve_refinement || s->certified_unscaled_l2_contract ||
+     s->small_btf_fused_ready || s->caller_frame_n!=(size_t)s->n ||
+     s->accuracy_policy!=KLS_ACCURACY_APPLICATION_MANAGED)
+    return kls_solve_lane_general(s,b,x);
+  --s->solve_lane_budget;
+  if(!kls_solve_pack_run(s,b,x)) {
+    s->solve_lane_armed=0;s->solve_lane_streak=0;
+    return 0;
+  }
+  s->private_cold_deadline=0;
+  if(s->solve_contract_probe==1 || s->solve_contract_probe==3)
+    s->solve_contract_probe=0;
+  if(s->low_rcond_solve_contract_state==1)
+    s->low_rcond_solve_contract_state=0;
+  s->solve_contract_verified=0;
+#ifdef KLS_SOLVE_LANE_TEST_EVENT
+  KLS_SOLVE_LANE_TEST_EVENT();
+#endif
+  return 1;
 }
 
 KLS_REPLAY_TEXT int kls_solve(kls_solver *solver,
