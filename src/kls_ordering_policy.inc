@@ -12014,6 +12014,13 @@ static int kls_choose_symbolic_inner(UF_long n,
         seed_symbolic->est_flops, (double)seed_symbolic->nblocks, 1.0, 0.0) -
       kls_policy_numeric_seconds(policy, (double)col_ptr[n], seed_score,
         seed_symbolic->est_flops, (double)seed_symbolic->nblocks, 0.0, 0.0);
+    /* A factor with fill to remove whose candidate is too dear for a
+       one-shot caller: left for the caller's own refactorizations to fund
+       (kls_deferred_order_step). */
+    kls_serial_candidate_deferred =
+      isfinite(seed_score) && seed_score > 2.0 * (double)col_ptr[n] &&
+      isfinite(serial_graph_seconds) && isfinite(serial_refactor_seconds) &&
+      serial_graph_seconds > 0.5 * serial_refactor_seconds;
     if (isfinite(seed_score) && seed_score > 2.0 * (double)col_ptr[n] &&
         isfinite(serial_graph_seconds) && isfinite(serial_refactor_seconds) &&
         serial_graph_seconds <= 0.5 * serial_refactor_seconds) {
