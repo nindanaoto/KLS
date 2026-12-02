@@ -5283,7 +5283,7 @@ static void *kls_egraph_refactor_pool_worker_main(void *arg) {
   for (;;) {
     unsigned long generation;
     unsigned spin = 0, gap_tick = 0;
-    uint64_t idle_start = 0;
+    uint64_t idle_start = 0, poll_until = 0;
     for (;;) {
       if (atomic_load_explicit(&pool->shutdown, memory_order_acquire)) {
         return NULL;
@@ -5292,6 +5292,10 @@ static void *kls_egraph_refactor_pool_worker_main(void *arg) {
         atomic_load_explicit(&pool->generation, memory_order_acquire);
       if (generation != seen_generation) {
         break;
+      }
+      if (poll_until) {
+        if (kls_idle_gap_now() < poll_until) { kls_cpu_relax(); continue; }
+        poll_until = 0;
       }
       /* The controller can adjust this hint while an idle worker polls.
          Job publication is still ordered by generation, not this budget. */
@@ -5309,8 +5313,8 @@ static void *kls_egraph_refactor_pool_worker_main(void *arg) {
       while (!atomic_load_explicit(&pool->shutdown, memory_order_acquire) &&
              atomic_load_explicit(&pool->generation,
                                   memory_order_acquire) ==
-               seen_generation) {
-        pthread_cond_wait(&pool->work_cond, &shared->lock);
+               seen_generation && !poll_until) {
+        kls_idle_gap_wait(&pool->idle_gap, &pool->work_cond, &shared->lock, &poll_until);
       }
       pthread_mutex_unlock(&shared->lock);
       spin = 0; gap_tick = 0; idle_start = 0;

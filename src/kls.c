@@ -1776,6 +1776,11 @@ typedef struct {
   uint64_t last_finish_ns;
   uint64_t gaps[KLS_IDLE_GAP_HISTORY];
   unsigned next, count;
+  /* Predicted ends of long gaps, as offsets from the last finish: workers
+     sleep up to nap_at[k], then poll until nap_until[k]. */
+  _Atomic uint64_t nap_at[KLS_IDLE_GAP_NAPS], nap_until[KLS_IDLE_GAP_NAPS];
+  _Atomic uint64_t nap_base_ns;
+  _Atomic unsigned nap_count;
 } kls_idle_gap;
 
 struct kls_egraph_refactor_pool {
@@ -2371,10 +2376,72 @@ static void kls_idle_gap_dispatch(kls_idle_gap *g) {
     if (want > KLS_IDLE_GAP_SPIN_CAP_NS) want = 0u;
   }
   atomic_store_explicit(&g->budget_ns, want, memory_order_relaxed);
+  /* Gaps too long to poll through can still be predictable: a caller that
+     does a similar amount of its own work between calls (a simulator's
+     device evaluation between Newton iterations, a longer pause at each
+     accepted step). The long gaps in the history are grouped into runs of
+     similar length, and each run seen at least twice predicts one window:
+     workers sleep until shortly before the run's shortest gap would end and
+     poll until shortly after its longest. All windows of one gap together
+     stay under half the polling cap, so a worker polls for at most that long
+     per gap however the gaps are distributed, and a gap matching no run
+     costs only the windows it passes through. */
+  unsigned naps = 0u;
+  if (!want && g->count == KLS_IDLE_GAP_HISTORY) {
+    uint64_t spent = 0u;
+    unsigned i = 0;
+    while (i < g->count && sorted[i] < KLS_IDLE_GAP_NAP_MIN_NS) ++i;
+    while (i < g->count && naps < KLS_IDLE_GAP_NAPS) {
+      const uint64_t lo = sorted[i];
+      unsigned k = i + 1u;
+      while (k < g->count &&
+             sorted[k] <= sorted[k - 1u] + sorted[k - 1u] / KLS_IDLE_GAP_NAP_RUN_DIV)
+        ++k;
+      const uint64_t hi = sorted[k - 1u];
+      const uint64_t lead = lo / KLS_IDLE_GAP_NAP_LEAD_DIV;
+      const uint64_t window = hi - lo + 2u * lead;
+      if (k - i >= 2u && spent + window <= KLS_IDLE_GAP_SPIN_CAP_NS / 2u) {
+        atomic_store_explicit(&g->nap_at[naps], lo - lead, memory_order_relaxed);
+        atomic_store_explicit(&g->nap_until[naps], hi + lead, memory_order_relaxed);
+        spent += window;
+        ++naps;
+      }
+      i = k;
+    }
+  }
+  atomic_store_explicit(&g->nap_count, naps, memory_order_relaxed);
+}
+/* Worker, holding the pool lock with nothing published: sleep until work is
+   signalled or until the next predicted window opens; in the latter case
+   *poll_until receives the time the window closes. The windows are offsets
+   from the last finish, so once the last one has passed (an idle solver) the
+   worker sleeps until it is signalled. */
+static void kls_idle_gap_wait(kls_idle_gap *g, pthread_cond_t *c,
+    pthread_mutex_t *m, uint64_t *poll_until) {
+  const unsigned naps = atomic_load_explicit(&g->nap_count, memory_order_relaxed);
+  const uint64_t base = atomic_load_explicit(&g->nap_base_ns, memory_order_relaxed);
+  const uint64_t now = kls_idle_gap_now();
+  for (unsigned k = 0; base && k < naps && k < KLS_IDLE_GAP_NAPS; ++k) {
+    const uint64_t until = base + atomic_load_explicit(&g->nap_until[k], memory_order_relaxed);
+    if (until <= now) continue;
+    const uint64_t at = base + atomic_load_explicit(&g->nap_at[k], memory_order_relaxed);
+    if (at > now) {
+      struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+      const uint64_t d = at - now;
+      ts.tv_sec += (time_t)(d / UINT64_C(1000000000));
+      ts.tv_nsec += (long)(d % UINT64_C(1000000000));
+      if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ++ts.tv_sec; }
+      if (pthread_cond_timedwait(c, m, &ts) != ETIMEDOUT) return;
+    }
+    *poll_until = until;
+    return;
+  }
+  pthread_cond_wait(c, m);
 }
 /* Dispatching thread, after the job's workers have finished. */
 static void kls_idle_gap_finish(kls_idle_gap *g) {
   g->last_finish_ns = kls_idle_gap_now();
+  atomic_store_explicit(&g->nap_base_ns, g->last_finish_ns, memory_order_relaxed);
 }
 /* A crew whose gap history is still short has no budget, so it sleeps
    between jobs even when the caller's calls are a millisecond apart. While
@@ -7331,7 +7398,7 @@ static void *kls_refactor_pool_worker_main(void *arg) {
        (~1ms per refactor) the futex round trips dominate dispatch. */
     unsigned long generation;
     unsigned spin = 0, gap_tick = 0;
-    uint64_t idle_start = 0;
+    uint64_t idle_start = 0, poll_until = 0;
     for (;;) {
       if (atomic_load_explicit(&pool->shutdown, memory_order_acquire)) {
         return NULL;
@@ -7340,6 +7407,10 @@ static void *kls_refactor_pool_worker_main(void *arg) {
         atomic_load_explicit(&pool->generation, memory_order_acquire);
       if (generation != seen_generation) {
         break;
+      }
+      if (poll_until) {
+        if (kls_idle_gap_now() < poll_until) { kls_cpu_relax(); continue; }
+        poll_until = 0;
       }
       if (spin < pool->worker_spin_iters) {
         spin++;
@@ -7350,8 +7421,8 @@ static void *kls_refactor_pool_worker_main(void *arg) {
       pthread_mutex_lock(&shared->lock);
       while (!atomic_load_explicit(&pool->shutdown, memory_order_acquire) &&
              atomic_load_explicit(&pool->generation, memory_order_acquire) ==
-               seen_generation) {
-        pthread_cond_wait(&pool->work_cond, &shared->lock);
+               seen_generation && !poll_until) {
+        kls_idle_gap_wait(&pool->idle_gap, &pool->work_cond, &shared->lock, &poll_until);
       }
       pthread_mutex_unlock(&shared->lock);
       spin = 0; gap_tick = 0; idle_start = 0;

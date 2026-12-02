@@ -125,6 +125,14 @@
  * this bound. */
 #define KLS_IDLE_GAP_SPIN_CAP_NS UINT64_C(20000000)
 #define KLS_IDLE_GAP_HISTORY 16
+/* Predicted polling windows for gaps beyond the cap (kls_idle_gap_dispatch):
+   at most this many windows; only gaps long enough that a timed sleep is
+   worth its wake-up latency; gaps within 1/RUN_DIV of their neighbour form
+   one run; a window opens 1/LEAD_DIV of the gap early and closes as late. */
+#define KLS_IDLE_GAP_NAPS 3
+#define KLS_IDLE_GAP_NAP_MIN_NS UINT64_C(1000000)
+#define KLS_IDLE_GAP_NAP_RUN_DIV 8u
+#define KLS_IDLE_GAP_NAP_LEAD_DIV 16u
 #define KLS_SNB_MAX_ENTRIES 150000000
 /* A lone task above this size is divided across the whole worker crew. */
 #define KLS_SNB_COOP_MIN_DOUBLES 32768
