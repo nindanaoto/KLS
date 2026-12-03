@@ -16838,6 +16838,7 @@ static void kls_deferred_order_step(kls_solver *s, const double *values) {
   const size_t nnz = a->nnz;
   const int csr = s->input_format == KLS_INPUT_CSR;
   const double incumbent_flops = s->stats.estimated_flops;
+  const int unchanged_before = s->unchanged_refactor_state;
   const kls_options incumbent = s->options;
   int64_t *p = malloc(((size_t)n + 1u) * sizeof(*p));
   int64_t *rows = malloc((nnz ? nnz : 1u) * sizeof(*rows));
@@ -16855,6 +16856,14 @@ static void kls_deferred_order_step(kls_solver *s, const double *values) {
       (void)kls_factor(s, values);
   }
   s->deferred_order_state = 2;
+  /* The factorization above re-armed the unchanged-values cache with the
+     values this very call is about to refactor; a caller whose values were
+     already known to change every call keeps that knowledge. */
+  if (unchanged_before < 0 && s->unchanged_refactor_state >= 0) {
+    KLS_FREE_AND_NULL(s->refactor_input_snapshot);
+    s->refactor_input_snapshot_valid = 0;
+    s->unchanged_refactor_state = -1;
+  }
   free(p); free(rows);
 }
 
