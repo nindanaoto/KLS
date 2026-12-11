@@ -13234,6 +13234,8 @@ static int analyze_candidate(kls_pattern_candidate *candidate,
     kls_block_order_checked = 0;
     kls_amf3_span_variant_selected = 0;
     kls_amf3_exact_selected = 0;
+    kls_serial_candidate_deferred = 0;
+    candidate->deferred_order_candidate = 0;
     candidate->auto_amf_exact=0;candidate->auto_amf_analysis_seconds=0;
     if(candidate->auto_amf_fallback)
       trilinos_klu_l_free_symbolic(&candidate->auto_amf_fallback,&candidate->auto_amf_fallback_common);
@@ -13263,6 +13265,11 @@ static int analyze_candidate(kls_pattern_candidate *candidate,
       candidate->selected_ordering==KLS_ORDERING_AMF3 && kls_amf3_exact_selected;
     kls_amf3_exact_selected=0;
     if(status==KLS_OK)kls_auto_exact_candidate(candidate,options);
+    candidate->deferred_order_candidate =
+      status == KLS_OK &&
+      candidate->selected_ordering == KLS_ORDERING_AMD &&
+      kls_serial_candidate_deferred;
+    kls_serial_candidate_deferred = 0;
     kls_amf3_span_variant_selected = 0;
     free(candidate->block_order_perm);
     candidate->block_order_perm = kls_block_order_proposal;

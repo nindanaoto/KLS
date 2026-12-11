@@ -54,6 +54,7 @@ int main(void) {
     assert(kls_factor(s,av)==KLS_OK);
     const kls_ordering before=s->stats.selected_ordering;
     const double flops=s->stats.estimated_flops;
+    const void *numeric_before=s->numeric;
     cycle(s,0.1);
     /* Not funded yet: nothing happens however often the caller returns. */
     s->deferred_order_state=1;
@@ -67,9 +68,11 @@ int main(void) {
     assert(s->deferred_order_state==2);
     if(s->stats.selected_ordering!=before)
       assert(s->stats.estimated_flops<=0.90*flops);
-    else
+    else {
       assert(s->stats.estimated_flops<=1.0001*flops && s->stats.estimated_flops>=0.9999*flops);
-    if(pass)assert(s->stats.selected_ordering==before);
+      assert(s->numeric==numeric_before);
+    }
+    if(pass)assert(s->stats.selected_ordering==before && s->numeric==numeric_before);
     for(int k=0;k<20;++k)cycle(s,0.4+0.01*k);
     assert(s->deferred_order_state==2);
     kls_destroy(s);

@@ -580,7 +580,8 @@ struct kls_solver {
   int generic_nd_numeric_validated; /* the provisional ND symbolic passed an
                                        actual KLU fill cap; suppress further
                                        ordering/coordinate speculation */
-  int generic_amf3_span_variant_selected; /* lower-span AMF3 portfolio arm;
+  int generic_amf3_span_variant_selected;
+  int deferred_order_candidate; /* lower-span AMF3 portfolio arm;
                                               first numeric must validate or
                                               restore ordinary AMF3 */
   trilinos_klu_l_symbolic *generic_btf_value_symbolic;
@@ -1511,6 +1512,7 @@ typedef struct kls_pattern_candidate {
   int generic_nd_bounded_symmetric_union;
   int generic_nd_lifecycle_near_tie;
   int generic_amf3_span_variant_selected;
+  int deferred_order_candidate;
   trilinos_klu_l_symbolic *generic_btf_value_symbolic;
   trilinos_klu_l_common generic_btf_value_common;
   kls_separator_analysis generic_btf_value_separator;
@@ -8891,7 +8893,9 @@ int kls_analyze_csc(kls_solver *solver,
   }
   adopt_candidate(solver, chosen);
   solver->accuracy_policy_locked=1;
-  solver->deferred_order_state = kls_serial_candidate_deferred &&
+  solver->deferred_order_state =
+    chosen->deferred_order_candidate &&
+    chosen->selected_ordering == KLS_ORDERING_AMD &&
     solver->options.ordering == KLS_ORDERING_AUTO ? 1 : 0;
   solver->deferred_order_observed = 0.0;
   solver->deferred_order_setup = 0.0;
@@ -8998,7 +9002,9 @@ int kls_analyze_csr(kls_solver *solver,
   }
   adopt_candidate(solver, chosen);
   solver->accuracy_policy_locked=1;
-  solver->deferred_order_state = kls_serial_candidate_deferred &&
+  solver->deferred_order_state =
+    chosen->deferred_order_candidate &&
+    chosen->selected_ordering == KLS_ORDERING_AMD &&
     solver->options.ordering == KLS_ORDERING_AUTO ? 1 : 0;
   solver->deferred_order_observed = 0.0;
   solver->deferred_order_setup = 0.0;
@@ -16908,7 +16914,10 @@ static void kls_deferred_order_revert(kls_solver *s, const double *values) {
 static void kls_deferred_order_step(kls_solver *s, const double *values) {
   s->deferred_order_state = 2;
   const private_original_operator *a = s->private_original;
-  if (a == NULL || a->p == NULL || a->rows == NULL || s->symbolic == NULL) return;
+  if (a == NULL || a->p == NULL || a->rows == NULL || s->symbolic == NULL ||
+      s->stats.selected_ordering != KLS_ORDERING_AMD) {
+    return;
+  }
   const int64_t n = (int64_t)a->n;
   const size_t nnz = a->nnz;
   const int csr = s->input_format == KLS_INPUT_CSR;
@@ -16927,6 +16936,23 @@ static void kls_deferred_order_step(kls_solver *s, const double *values) {
   for (size_t k = 0; k < nnz; ++k) rows[k] = (int64_t)a->rows[k];
   kls_options candidate = incumbent;
   candidate.ordering = KLS_ORDERING_AMF3;
+  /* Probe AMF3 symbolic flop reduction on an isolated solver first so a
+     non-winning candidate never disturbs the live incumbent factor or pivots. */
+  int probe_wins = 0;
+  kls_solver *probe = NULL;
+  if (kls_create(&probe) == KLS_OK && probe != NULL) {
+    (void)kls_set_accuracy_policy(probe, s->accuracy_policy);
+    if (kls_deferred_order_analyze(probe, p, rows, n, csr, &candidate) == KLS_OK &&
+        probe->stats.estimated_flops > 0.0 &&
+        probe->stats.estimated_flops <= 0.90 * incumbent_flops) {
+      probe_wins = 1;
+    }
+    kls_destroy(probe);
+  }
+  if (!probe_wins) {
+    free(p); free(rows);
+    return;
+  }
   int kept = kls_deferred_order_analyze(s, p, rows, n, csr, &candidate) == KLS_OK &&
     s->stats.estimated_flops > 0.0 &&
     s->stats.estimated_flops <= 0.90 * incumbent_flops &&
