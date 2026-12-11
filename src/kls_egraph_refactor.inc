@@ -3824,6 +3824,332 @@ static UF_long kls_egraph_scale_row_boundary(
   return low;
 }
 
+typedef struct {
+  UF_long root;
+  UF_long min_col;
+  double work;
+} kls_prefix_component;
+
+static int kls_compare_prefix_col(const void *lhs, const void *rhs) {
+  const kls_prefix_component *a = (const kls_prefix_component *)lhs;
+  const kls_prefix_component *b = (const kls_prefix_component *)rhs;
+  if (a->min_col != b->min_col) return a->min_col < b->min_col ? -1 : 1;
+  return (a->root > b->root) - (a->root < b->root);
+}
+
+static int kls_compare_prefix_work(const void *lhs, const void *rhs) {
+  const kls_prefix_component *a = (const kls_prefix_component *)lhs;
+  const kls_prefix_component *b = (const kls_prefix_component *)rhs;
+  if (a->work != b->work) return a->work < b->work ? 1 : -1;
+  return (a->root > b->root) - (a->root < b->root);
+}
+
+static UF_long kls_prefix_root(UF_long *parent, UF_long k) {
+  while (parent[k] != k) {
+    parent[k] = parent[parent[k]];
+    k = parent[k];
+  }
+  return k;
+}
+
+/* Extend the barrier-free prefix across topological levels as long as the
+   connected components of the realized U-dependency DAG can be balanced across
+   workers. Partition components contiguously in column order to preserve cache
+   locality, falling back to greedy LPT when adjacent heavy components would
+   imbalance contiguous slices. */
+static int kls_build_component_prefix(kls_solver *s, UF_long count,
+                                      int threads) {
+  kls_private_prefix *plan = &s->private_prefix;
+  const UF_long n = s->n;
+  if (n <= 0 || count <= 0 || threads < 2 ||
+      (uintmax_t)n > KLS_MAX_ALLOCATION / sizeof(kls_prefix_component) ||
+      (uintmax_t)n > KLS_MAX_ALLOCATION / sizeof(double) ||
+      (uintmax_t)n > KLS_MAX_ALLOCATION / sizeof(UF_long)) {
+    return 0;
+  }
+  UF_long *parent = (UF_long *)malloc((size_t)n * sizeof(*parent));
+  UF_long *min_col = (UF_long *)malloc((size_t)n * sizeof(*min_col));
+  UF_long *cols = (UF_long *)malloc((size_t)n * sizeof(*cols));
+  double *weight = (double *)calloc((size_t)n, sizeof(*weight));
+  double *load = (double *)calloc((size_t)threads, sizeof(*load));
+  UF_long *offset = (UF_long *)calloc((size_t)threads + 1u, sizeof(*offset));
+  UF_long *cursor = (UF_long *)calloc((size_t)threads, sizeof(*cursor));
+  kls_prefix_component *components =
+    (kls_prefix_component *)malloc((size_t)n * sizeof(*components));
+  int *owner = (int *)malloc((size_t)n * sizeof(*owner));
+  if (!parent || !min_col || !cols || !weight || !load ||
+      !offset || !cursor || !components || !owner) {
+    goto decline;
+  }
+
+  UF_long chosen = 0;
+  double chosen_total = 0.0;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (UF_long k = 0; k < n; ++k) {
+      parent[k] = k;
+      min_col[k] = k;
+      weight[k] = 0.0;
+      owner[k] = -1;
+    }
+    double total = 0.0;
+    double maximum = 0.0;
+    const UF_long tail_reserve = (UF_long)threads * 2u;
+    for (UF_long lv = 0; lv + 1u < s->refactor_level_count; ++lv) {
+      const UF_long begin = s->refactor_level_ptr[lv];
+      const UF_long end = s->refactor_level_ptr[lv + 1u];
+      if (end > n || (pass && end > chosen) ||
+          (!pass && n - end < tail_reserve)) {
+        break;
+      }
+      for (UF_long pos = begin; pos < end; ++pos) {
+        if (kls_observed_parallel_build_expired(s, pos)) goto decline;
+        const UF_long k = s->refactor_level_cols[pos];
+        if (k < 0 || k >= n) goto decline;
+        const UF_long block = s->symbolic->R[s->refactor_col_block[k]];
+        UF_long root = k;
+        double work = 24.0 + (double)s->numeric->Llen[k];
+        for (UF_long p = 0; p < (UF_long)s->numeric->Ulen[k]; ++p) {
+          const UF_long dep = block + s->refactor_u_indices[k][p];
+          if (dep < 0 || dep >= k) goto decline;
+          work += 1.0 + (double)s->numeric->Llen[dep];
+          UF_long r = kls_prefix_root(parent, dep);
+          if (root != r) {
+            if (weight[r] > weight[root]) {
+              const UF_long tmp = root;
+              root = r;
+              r = tmp;
+            }
+            parent[r] = root;
+            weight[root] += weight[r];
+            weight[r] = 0.0;
+            if (min_col[r] < min_col[root]) min_col[root] = min_col[r];
+          }
+        }
+        weight[root] += work;
+        total += work;
+        if (weight[root] > maximum) maximum = weight[root];
+      }
+      if (!pass && end >= count) {
+        if ((double)threads * maximum > 1.1 * total) break;
+        chosen = end;
+        chosen_total = total;
+      }
+    }
+    if (!chosen) goto decline;
+  }
+
+  UF_long component_count = 0;
+  for (UF_long k = 0; k < n; ++k) {
+    if (weight[k] > 0.0) {
+      components[component_count++] =
+        (kls_prefix_component){k, min_col[k], weight[k]};
+    }
+  }
+  if (component_count == 0) goto decline;
+
+  /* First try a contiguous column-order partition so each worker touches a
+     contiguous range of columns and cache lines. */
+  qsort(components, (size_t)component_count, sizeof(*components),
+        kls_compare_prefix_col);
+  const double target = chosen_total / (double)threads;
+  double prefix_work = 0.0;
+  int current_worker = 0;
+  for (UF_long i = 0; i < component_count; ++i) {
+    const double w = components[i].work;
+    while (current_worker + 1 < threads && load[current_worker] > 0.0) {
+      const double boundary = (double)(current_worker + 1) * target;
+      if (prefix_work >= boundary ||
+          (prefix_work + w - boundary) > (boundary - prefix_work)) {
+        ++current_worker;
+      } else {
+        break;
+      }
+    }
+    owner[components[i].root] = current_worker;
+    load[current_worker] += w;
+    prefix_work += w;
+  }
+  double max_load = 0.0;
+  for (int t = 0; t < threads; ++t) {
+    if (load[t] > max_load) max_load = load[t];
+  }
+  if (max_load > 1.15 * target) {
+    memset(load, 0, (size_t)threads * sizeof(*load));
+    qsort(components, (size_t)component_count, sizeof(*components),
+          kls_compare_prefix_work);
+    for (UF_long i = 0; i < component_count; ++i) {
+      int best = 0;
+      for (int t = 1; t < threads; ++t) {
+        if (load[t] < load[best]) best = t;
+      }
+      owner[components[i].root] = best;
+      load[best] += components[i].work;
+    }
+  }
+
+  for (UF_long p = 0; p < chosen; ++p) {
+    const UF_long k = s->refactor_level_cols[p];
+    const UF_long r = kls_prefix_root(parent, k);
+    if (owner[r] < 0) goto decline;
+    offset[owner[r] + 1]++;
+  }
+  for (int t = 0; t < threads; ++t) {
+    offset[t + 1] += offset[t];
+    cursor[t] = offset[t];
+  }
+  if (offset[threads] != chosen) goto decline;
+  for (UF_long k = 0; k < n; ++k) {
+    const UF_long r = kls_prefix_root(parent, k);
+    if (owner[r] >= 0) cols[cursor[owner[r]]++] = k;
+  }
+  for (int t = 0; t < threads; ++t) {
+    if (cursor[t] != offset[t + 1]) goto decline;
+  }
+  plan->scheduled = chosen;
+  plan->offsets = offset;
+  plan->columns = cols;
+  free(parent);
+  free(min_col);
+  free(weight);
+  free(load);
+  free(cursor);
+  free(components);
+  free(owner);
+  return 1;
+
+decline:
+  free(parent);
+  free(min_col);
+  free(cols);
+  free(weight);
+  free(load);
+  free(offset);
+  free(cursor);
+  free(components);
+  free(owner);
+  return 0;
+}
+
+/* Split a level prefix into contiguous worker-owned column ranges. Within
+   each range, retain a column only if every U predecessor was retained by
+   the same worker. The remaining columns form a short dependency pipeline. */
+static int kls_build_private_prefix(kls_solver *solver, UF_long count,
+                                    int thread_count) {
+  kls_private_prefix *plan = &solver->private_prefix;
+  if (count <= 0 || thread_count < 2 ||
+      (uintmax_t)count > KLS_MAX_ALLOCATION / sizeof(UF_long) ||
+      (uintmax_t)solver->n > KLS_MAX_ALLOCATION) {
+    return 0;
+  }
+  UF_long *offsets = (UF_long *)calloc((size_t)thread_count + 1u, sizeof(*offsets));
+  UF_long *columns = (UF_long *)malloc((size_t)count * sizeof(*columns));
+  unsigned char *membership = (unsigned char *)calloc((size_t)solver->n, sizeof(*membership));
+  if (offsets == NULL || columns == NULL || membership == NULL) goto decline;
+
+  for (UF_long i = 0; i < count; ++i) {
+    if (kls_observed_parallel_build_expired(solver, i)) goto decline;
+    membership[solver->refactor_level_cols[i]] = 1;
+  }
+  UF_long retained = 0;
+  UF_long shared = 0;
+  const UF_long span = solver->n / thread_count +
+                       (solver->n % thread_count != 0);
+  for (int tid = 0; tid < thread_count; ++tid) {
+    const UF_long first = (UF_long)tid * span;
+    offsets[tid] = retained;
+    if (first >= solver->n) continue;
+    const UF_long end = solver->n - first < span ? solver->n : first + span;
+    for (UF_long k = first; k < end; ++k) {
+      if (kls_observed_parallel_build_expired(solver, k)) goto decline;
+      if (!membership[k]) continue;
+      const UF_long block_start = solver->symbolic->R[solver->refactor_col_block[k]];
+      const UF_long *deps = solver->refactor_u_indices[k];
+      int local = 1;
+      for (UF_long p = 0; p < (UF_long)solver->numeric->Ulen[k]; ++p) {
+        const UF_long dep = block_start + deps[p];
+        if (dep < first || dep >= k || membership[dep] != 2) {
+          local = 0;
+          break;
+        }
+      }
+      if (local) {
+        columns[retained++] = k;
+        membership[k] = 2;
+      } else {
+        columns[count - 1u - shared++] = k;
+      }
+    }
+  }
+  offsets[thread_count] = retained;
+  if (retained + shared != count || shared > count / 40u) goto decline;
+  free(membership);
+  plan->scheduled = 0;
+  plan->offsets = offsets;
+  plan->columns = columns;
+  return 1;
+
+decline:
+  free(offsets);
+  free(columns);
+  free(membership);
+  return 0;
+}
+
+/* Warm the existing per-matrix executor first. Race the two schedules in
+   four ABBA groups. Each observation is an actual successful refactor. */
+static int kls_select_private_prefix(kls_solver *solver, UF_long count,
+                                     int thread_count) {
+  kls_private_prefix *plan = &solver->private_prefix;
+  if (plan->count != count || plan->threads != thread_count) {
+    free(plan->columns);
+    free(plan->offsets);
+    memset(plan, 0, sizeof(*plan));
+    plan->threads = thread_count;
+    plan->count = count;
+  }
+  if (plan->choice) return plan->choice > 0;
+  if (plan->warm < 32u) {
+    ++plan->warm;
+    return 0;
+  }
+  if (!plan->columns &&
+      !kls_build_component_prefix(solver, count, thread_count) &&
+      !kls_build_private_prefix(solver, count, thread_count)) {
+    plan->choice = -1;
+    return 0;
+  }
+  const unsigned position = plan->samples % 4u;
+  return position == 1u || position == 2u;
+}
+
+static void kls_score_private_prefix(kls_private_prefix *plan,
+                                     int private_used, double elapsed) {
+  plan->group_seconds[private_used] += elapsed;
+  if (++plan->samples % 4u) return;
+  if (plan->group_seconds[1] < 0.97 * plan->group_seconds[0]) ++plan->wins;
+  plan->group_seconds[0] = plan->group_seconds[1] = 0.0;
+  if (plan->samples == 16u) plan->choice = plan->wins >= 3u ? 1 : -1;
+}
+
+static void kls_run_private_prefix(kls_egraph_refactor_worker *worker) {
+  kls_egraph_refactor_shared *shared = worker->shared;
+  const kls_private_prefix *plan = &shared->solver->private_prefix;
+  for (UF_long p = plan->offsets[worker->tid]; p < plan->offsets[worker->tid + 1]; ++p) {
+    const UF_long col = plan->columns[p];
+    if (!kls_egraph_refactor_dispatch_column(worker, col, 0)) break;
+    if (!shared->cluster_done_premarked) kls_egraph_refactor_mark_done(shared, col);
+  }
+  kls_egraph_cluster_barrier_wait(worker);
+  if (plan->scheduled) return;
+  const UF_long remaining = plan->count - plan->offsets[plan->threads];
+  for (UF_long p = worker->tid; p < remaining; p += plan->threads) {
+    const UF_long col = plan->columns[plan->count - 1u - p];
+    if (kls_egraph_refactor_should_stop(shared) ||
+        !kls_egraph_refactor_dispatch_column(worker, col, 1)) break;
+    kls_egraph_refactor_mark_done(shared, col);
+  }
+}
+
 static void kls_egraph_refactor_worker_run(kls_egraph_refactor_worker *worker) {
   if (worker == NULL || worker->shared == NULL) {
     return;
@@ -3925,7 +4251,9 @@ static void kls_egraph_refactor_worker_run(kls_egraph_refactor_worker *worker) {
     (separator_cluster_tail_column_count == 0u ||
      separator_cluster_tail_cols != NULL);
 
-  if (use_separator_private) {
+  if (shared->use_private_prefix) {
+    kls_run_private_prefix(worker);
+  } else if (use_separator_private) {
     const UF_long begin =
       separator_private_thread_ptr[worker->tid];
     const UF_long end =
@@ -7466,6 +7794,43 @@ static int kls_egraph_mapped_refactor(kls_solver *solver,
                       : solver->n),
     memory_order_release);
   shared->pipeline_pos_end = solver->n;
+  shared->use_private_prefix = 0;
+  double prefix_trial_start = 0.0;
+  if (shared->btf_unscaled_plain && !shared->separator_private &&
+      pipeline_done != NULL && cluster_level_count > 0 &&
+      cluster_level_count < solver->refactor_level_count &&
+      solver->refactor_level_ptr != NULL && solver->refactor_level_cols != NULL &&
+      solver->refactor_u_indices != NULL && solver->refactor_col_block != NULL &&
+      solver->common.flops >= 50000.0) {
+    const UF_long count = solver->refactor_level_ptr[cluster_level_count];
+    if (count > 0) {
+      shared->use_private_prefix =
+        kls_select_private_prefix(solver, count, thread_count);
+      const kls_private_prefix *plan = &solver->private_prefix;
+      if (plan->columns != NULL && plan->choice == 0) {
+        prefix_trial_start = kls_now_seconds();
+      }
+      if (shared->use_private_prefix && plan->scheduled > 0) {
+        atomic_store_explicit(&shared->next_pipeline_pos,
+                              (unsigned long)plan->scheduled,
+                              memory_order_release);
+        if (shared->cluster_done_premarked) {
+          for (UF_long pos = count; pos < plan->scheduled; ++pos) {
+            atomic_store_explicit(
+              &pipeline_done[solver->refactor_level_cols[pos]],
+              pipeline_generation, memory_order_relaxed);
+          }
+        }
+      } else if (shared->use_private_prefix && shared->cluster_done_premarked) {
+        /* These columns will execute in the dependency-waiting pipeline.
+           Undo the ordinary cluster premark before the workers start. */
+        for (UF_long p = plan->offsets[thread_count]; p < count; ++p) {
+          atomic_store_explicit(&pipeline_done[plan->columns[p]], 0,
+                                memory_order_relaxed);
+        }
+      }
+    }
+  }
   shared->cluster_level_count =
     pipeline_done != NULL ? cluster_level_count : solver->refactor_level_count;
   shared->udiag_recip =
@@ -7514,6 +7879,13 @@ static int kls_egraph_mapped_refactor(kls_solver *solver,
   }
 
   kls_egraph_pool_dispatch_and_wait(pool, shared, thread_count);
+  if (prefix_trial_start != 0.0 && !shared->invalid && !shared->pivot_rejected &&
+      !shared->singular &&
+      !atomic_load_explicit(&shared->trial_deadline_hit, memory_order_relaxed)) {
+    kls_score_private_prefix(&solver->private_prefix, shared->use_private_prefix,
+                             kls_now_seconds() - prefix_trial_start);
+  }
+  shared->use_private_prefix = 0;
   if (native_l_values != NULL) {
     solver->refactor_l_values = native_l_values;
     solver->refactor_u_values = native_u_values;

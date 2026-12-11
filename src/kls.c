@@ -441,6 +441,17 @@ typedef struct kls_btf_l_descriptor {
   uint32_t offset;
 } kls_btf_l_descriptor;
 
+typedef struct {
+  UF_long *offsets;
+  UF_long *columns;
+  UF_long count;
+  UF_long scheduled;
+  int threads;
+  int choice;
+  unsigned warm, samples, wins;
+  double group_seconds[2];
+} kls_private_prefix;
+
 struct kls_solver {
   kls_accuracy_policy accuracy_policy;
   int accuracy_policy_locked;
@@ -1133,6 +1144,7 @@ struct kls_solver {
   UF_long row_refactor_tail_count;
   UF_long *refactor_level_ptr;
   UF_long *refactor_level_cols;
+  kls_private_prefix private_prefix;
 
   UF_long *refactor_level_thread_ptr;
   UF_long *refactor_separator_private_cols;
@@ -1620,6 +1632,7 @@ typedef struct kls_egraph_refactor_shared {
   int btf_scalar_run_exec;
 
   UF_long pipeline_pos_end;
+  int use_private_prefix;
   UF_long cluster_level_count;
   int cluster_done_premarked;
   int separator_private;
@@ -3343,6 +3356,9 @@ static void free_refactor_schedule(kls_solver *solver) {
     return;
   }
   KLS_FREE_AND_NULL(solver->refactor_level_ptr);
+  KLS_FREE_AND_NULL(solver->private_prefix.offsets);
+  KLS_FREE_AND_NULL(solver->private_prefix.columns);
+  memset(&solver->private_prefix, 0, sizeof(solver->private_prefix));
   KLS_FREE_AND_NULL(solver->refactor_level_cols);
   KLS_FREE_AND_NULL(solver->refactor_level_thread_ptr);
   KLS_FREE_AND_NULL(solver->refactor_separator_private_cols);

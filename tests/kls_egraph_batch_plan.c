@@ -6,6 +6,148 @@
   fprintf(stderr, "batch plan contract failed at line %d\n", __LINE__); \
   return 1; } } while (0)
 
+static int check_private_prefix(void) {
+  enum { N = 96 };
+  UF_long columns[N], block[N] = {0}, dependency[N] = {0};
+  UF_long lengths[N] = {0}, llengths[N] = {0}, *indices[N] = {0}, ranges[2] = {0, N};
+  UF_long level_ptr[2] = {0, N};
+  trilinos_klu_l_numeric numeric = {0};
+  trilinos_klu_l_symbolic symbolic = {0};
+  kls_solver solver = {0};
+  for (unsigned k = 0; k < N; ++k) {
+    columns[k] = N - 1 - k;
+    indices[k] = &dependency[k];
+  }
+  /* A cross-worker predecessor excludes both its consumer and that
+     consumer's local descendant from the barrier-free region. */
+  dependency[49] = 4;
+  dependency[50] = 49;
+  lengths[49] = lengths[50] = 1;
+  numeric.Ulen = lengths;
+  numeric.Llen = llengths;
+  symbolic.R = ranges;
+  solver.n = N;
+  solver.numeric = &numeric;
+  solver.symbolic = &symbolic;
+  solver.refactor_level_count = 1;
+  solver.refactor_level_ptr = level_ptr;
+  solver.refactor_level_cols = columns;
+  solver.refactor_col_block = block;
+  solver.refactor_u_indices = indices;
+  kls_private_prefix *plan = &solver.private_prefix;
+  for (int call = 0; call < 32; ++call) {
+    CHECK(!kls_select_private_prefix(&solver, N, 2));
+  }
+  for (int sample = 0; sample < 16; ++sample) {
+    const int use_private = kls_select_private_prefix(&solver, N, 2);
+    CHECK(use_private == (sample % 4 == 1 || sample % 4 == 2));
+    kls_score_private_prefix(plan, use_private, use_private ? 1.0 : 2.0);
+  }
+  CHECK(kls_select_private_prefix(&solver, N, 2));
+  CHECK(plan->scheduled == 0);
+  CHECK(plan->offsets[1] == N / 2 && plan->offsets[2] == N - 2);
+  CHECK(plan->columns[N - 1] == 49 && plan->columns[N - 2] == 50);
+  unsigned seen[N] = {0};
+  for (int i = 0; i < N; ++i) {
+    CHECK(plan->columns[i] >= 0 && plan->columns[i] < N);
+    CHECK(++seen[plan->columns[i]] == 1);
+  }
+  /* A crew change invalidates both the ranges and the timing verdict. */
+  CHECK(!kls_select_private_prefix(&solver, N, 3));
+  CHECK(!plan->columns && !plan->offsets && !plan->choice && !plan->samples);
+  return 0;
+}
+
+static int check_component_prefix_contiguous(void) {
+  /* 8 independent two-column chains (16 cols across 2 levels) plus 4 tail cols
+     merged at level 2. Contiguous partition for 2 threads should assign chains
+     0..3 (cols 0..7) to worker 0 and chains 4..7 (cols 8..15) to worker 1. */
+  enum { N = 20 };
+  UF_long level_ptr[4] = {0, 8, 16, 20};
+  UF_long level_cols[N] = {
+    0, 2, 4, 6, 8, 10, 12, 14,
+    1, 3, 5, 7, 9, 11, 13, 15,
+    16, 17, 18, 19
+  };
+  UF_long block[N] = {0}, deps[N] = {0};
+  UF_long ulen[N] = {0}, llen[N] = {0}, *uind[N] = {0}, ranges[2] = {0, N};
+  for (int k = 0; k < 16; ++k) {
+    uind[k] = &deps[k];
+    if (k % 2 == 1) {
+      deps[k] = k - 1;
+      ulen[k] = 1;
+    }
+  }
+  trilinos_klu_l_numeric numeric = {0};
+  trilinos_klu_l_symbolic symbolic = {0};
+  kls_solver solver = {0};
+  numeric.Ulen = ulen;
+  numeric.Llen = llen;
+  symbolic.R = ranges;
+  solver.n = N;
+  solver.numeric = &numeric;
+  solver.symbolic = &symbolic;
+  solver.refactor_level_count = 3;
+  solver.refactor_level_ptr = level_ptr;
+  solver.refactor_level_cols = level_cols;
+  solver.refactor_col_block = block;
+  solver.refactor_u_indices = uind;
+
+  CHECK(kls_build_component_prefix(&solver, 8, 2));
+  kls_private_prefix *plan = &solver.private_prefix;
+  CHECK(plan->scheduled == 16);
+  CHECK(plan->offsets[0] == 0 && plan->offsets[1] == 8 && plan->offsets[2] == 16);
+  for (int i = 0; i < 8; ++i) CHECK(plan->columns[i] == i);
+  for (int i = 0; i < 8; ++i) CHECK(plan->columns[8 + i] == 8 + i);
+  free(plan->columns);
+  free(plan->offsets);
+  return 0;
+}
+
+static int check_component_prefix_lpt_fallback(void) {
+  /* 4 components in column order with weights [500, 500, 10, 10] plus 4 tail
+     cols. Any contiguous 2-way cut puts at least 520 vs 500? Wait: [500 | 520]
+     IS balanced; make weights [10, 500, 500, 10] -> contiguous cuts are
+     [10 | 1010] or [510 | 510]. Make 3 components [500, 500, 500] on 2 threads?
+     No, 2*500 <= 1.1*1500 is 1000 <= 1650 (passes!), and contiguous cuts for
+     [100, 100, 400, 400] on 2 threads -> [200 | 800] or [600 | 400] (1.2x > 1.15x!),
+     while LPT produces [400+100 | 400+100] = [500 | 500]! */
+  enum { N = 8 };
+  UF_long level_ptr[3] = {0, 4, 8};
+  UF_long level_cols[N] = {0, 1, 2, 3, 4, 5, 6, 7};
+  UF_long block[N] = {0}, deps[N] = {0};
+  UF_long ulen[N] = {0}, llen[N] = {76, 76, 376, 376, 0, 0, 0, 0};
+  UF_long *uind[N] = {0}, ranges[2] = {0, N};
+  for (int k = 0; k < N; ++k) uind[k] = &deps[k];
+  trilinos_klu_l_numeric numeric = {0};
+  trilinos_klu_l_symbolic symbolic = {0};
+  kls_solver solver = {0};
+  numeric.Ulen = ulen;
+  numeric.Llen = llen;
+  symbolic.R = ranges;
+  solver.n = N;
+  solver.numeric = &numeric;
+  solver.symbolic = &symbolic;
+  solver.refactor_level_count = 2;
+  solver.refactor_level_ptr = level_ptr;
+  solver.refactor_level_cols = level_cols;
+  solver.refactor_col_block = block;
+  solver.refactor_u_indices = uind;
+
+  CHECK(kls_build_component_prefix(&solver, 4, 2));
+  kls_private_prefix *plan = &solver.private_prefix;
+  CHECK(plan->scheduled == 4);
+  CHECK(plan->offsets[0] == 0 && plan->offsets[1] == 2 && plan->offsets[2] == 4);
+  /* LPT pairs one heavy (2 or 3) with one light (0 or 1) per worker. */
+  const UF_long w0a = plan->columns[0], w0b = plan->columns[1];
+  const UF_long w1a = plan->columns[2], w1b = plan->columns[3];
+  CHECK(w0a < w0b && w1a < w1b);
+  CHECK((llen[w0a] + llen[w0b]) == (llen[w1a] + llen[w1b]));
+  free(plan->columns);
+  free(plan->offsets);
+  return 0;
+}
+
 static int check_padded_prefix(void) {
   enum { N = 80, WIDTH = 5, TAIL = 64 };
   UF_long run_of[N] = {0}, start[1], length[1] = {WIDTH};
@@ -240,6 +382,9 @@ int main(void) {
     8, 0, 0, 8, runs) == 2);
   CHECK(check_fusion() == 0);
   CHECK(check_padded_prefix() == 0);
+  CHECK(check_private_prefix() == 0);
+  CHECK(check_component_prefix_contiguous() == 0);
+  CHECK(check_component_prefix_lpt_fallback() == 0);
   puts("EGraph cached batch structural and fusion contracts passed");
   return 0;
 }
