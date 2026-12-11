@@ -5816,6 +5816,7 @@ static void *kls_egraph_refactor_pool_worker_main(void *arg) {
   for (;;) {
     unsigned long generation;
     unsigned spin = 0, gap_tick = 0;
+    int polled_budget = 0;
     uint64_t idle_start = 0, poll_until = 0;
     for (;;) {
       if (atomic_load_explicit(&pool->shutdown, memory_order_acquire)) {
@@ -5832,13 +5833,18 @@ static void *kls_egraph_refactor_pool_worker_main(void *arg) {
       }
       /* The controller can adjust this hint while an idle worker polls.
          Job publication is still ordered by generation, not this budget. */
-      if (spin < atomic_load_explicit(&pool->worker_spin_iters,
+      if (!polled_budget &&
+          spin < atomic_load_explicit(&pool->worker_spin_iters,
                                       memory_order_relaxed)) {
         spin++;
         kls_cpu_relax();
         continue;
       }
-      if (kls_idle_gap_poll(&pool->idle_gap, &idle_start, &gap_tick)) continue;
+      if (!polled_budget &&
+          kls_idle_gap_poll(&pool->idle_gap, &idle_start, &gap_tick)) {
+        continue;
+      }
+      polled_budget = 1;
       /* Repeated SPICE refactors arrive back to back, so a short spin
          usually catches the next generation without a futex round trip;
          fall back to the condition variable when the solver goes idle. */
@@ -5850,7 +5856,9 @@ static void *kls_egraph_refactor_pool_worker_main(void *arg) {
         kls_idle_gap_wait(&pool->idle_gap, &pool->work_cond, &shared->lock, &poll_until);
       }
       pthread_mutex_unlock(&shared->lock);
-      spin = 0; gap_tick = 0; idle_start = 0;
+      if (!poll_until) {
+        spin = 0; gap_tick = 0; idle_start = 0; polled_budget = 0;
+      }
     }
     seen_generation = generation;
 
@@ -8089,6 +8097,10 @@ static int kls_egraph_mapped_refactor(kls_solver *solver,
   }
 
   kls_egraph_pool_dispatch_and_wait(pool, shared, thread_count);
+  if (!solver->observed_parallel.active && !shared->invalid &&
+      !shared->pivot_rejected && !shared->singular) {
+    ++solver->egraph_refactor_calls;
+  }
   if (prefix_trial_start != 0.0 && !shared->invalid && !shared->pivot_rejected &&
       !shared->singular &&
       !atomic_load_explicit(&shared->trial_deadline_hit, memory_order_relaxed)) {

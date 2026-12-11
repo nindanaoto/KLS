@@ -93,6 +93,11 @@ static int kls_pts_solve_available(const kls_solver *solver) {
          solver->pts->solve_decision >= 0;
 }
 
+static int kls_pts_tsolve_adopted(const kls_solver *solver) {
+  return solver != NULL && solver->pts != NULL &&
+         solver->pts->tsolve_decision > 0;
+}
+
 static int kls_pts_refactor_ready(const kls_solver *solver) {
   return solver != NULL && solver->pts != NULL &&
          solver->pts->refactor_ok;

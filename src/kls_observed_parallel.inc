@@ -27,7 +27,8 @@ static int kls_observed_parallel_capable(const kls_solver *s) {
     !s->snb && s->lean_choice<0 && s->lean_probe_arm<=0 &&
     !s->row_refactor_values_ready && !s->row_refactor_values_dirty &&
     !s->row_accept_pending_side && !s->lean_reaudit_pending_side &&
-    !s->refactor_l_packed_valid && !s->refactor_u_packed_valid &&
+    (s->observed_parallel.choice == 2 ||
+     (!s->refactor_l_packed_valid && !s->refactor_u_packed_valid)) &&
     s->solve_contract_probe>=1 && s->solve_contract_probe<=2 &&
     s->transpose_cycle.choice<=0 && !s->transpose_cycle.active &&
     s->private_original_valid &&

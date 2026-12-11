@@ -6016,16 +6016,26 @@ static void kls_sync_authoritative_packed_u_values(kls_solver *solver) {
 }
 
 static uint64_t kls_execution_domain_llc_bytes(void);
+static int kls_pts_tsolve_adopted(const kls_solver *solver);
 
 static int kls_authoritative_packed_lu_enabled(const kls_solver *solver) {
-  if (solver == NULL) {
+  if (solver == NULL || solver->i32solve_state <= 0 ||
+      solver->numeric == NULL || solver->symbolic == NULL) {
     return 0;
   }
-  if (!kls_repeated_update_workload(&solver->options) ||
-      solver->i32solve_state <= 0 || solver->numeric == NULL) {
+  const int declared_repeated = kls_repeated_update_workload(&solver->options);
+  const int observed_repeated =
+    !declared_repeated &&
+    solver->egraph_refactor_calls >= 16u &&
+    !solver->observed_parallel.active &&
+    solver->observed_parallel.choice != 1 &&
+    (solver->symbolic->nblocks == 1u || kls_pts_tsolve_adopted(solver));
+  if (!declared_repeated && !observed_repeated) {
     return 0;
   }
-  if (solver->pts != NULL && solver->pts_ref_decision >= 0) {
+  if (solver->pts != NULL &&
+      (solver->pts_ref_decision > 0 ||
+       (declared_repeated && solver->pts_ref_decision >= 0))) {
     /* Do not make an EGraph trial authoritative while the independently
        measured subtree refactor tournament is still live or has won. */
     return 0;

@@ -869,6 +869,7 @@ struct kls_solver {
   int32_t *refactor_l_dense_prefix;
   int refactor_l_dense_prefix_tried;
   unsigned refactor_l_dense_prefix_warm;
+  unsigned egraph_refactor_calls;
   int32_t *refactor_l_indices32_storage;
   int32_t **refactor_l_sorted_indices32;
   int32_t *refactor_l_sorted_indices32_storage;
@@ -2419,10 +2420,15 @@ static void kls_idle_gap_dispatch(kls_idle_gap *g) {
      per gap however the gaps are distributed, and a gap matching no run
      costs only the windows it passes through. */
   unsigned naps = 0u;
-  if (!want && g->count == KLS_IDLE_GAP_HISTORY) {
+  if (g->count == KLS_IDLE_GAP_HISTORY) {
     uint64_t spent = 0u;
     unsigned i = 0;
-    while (i < g->count && sorted[i] < KLS_IDLE_GAP_NAP_MIN_NS) ++i;
+    const uint64_t min_nap =
+      want > KLS_IDLE_GAP_NAP_MIN_NS ? want : KLS_IDLE_GAP_NAP_MIN_NS;
+    while (i < g->count &&
+           (sorted[i] < min_nap || (want && sorted[i] <= want))) {
+      ++i;
+    }
     while (i < g->count && naps < KLS_IDLE_GAP_NAPS) {
       const uint64_t lo = sorted[i];
       unsigned k = i + 1u;
@@ -3023,6 +3029,7 @@ static void free_refactor_lu_pointer_cache(kls_solver *solver) {
   KLS_FREE_AND_NULL(solver->refactor_l_dense_prefix);
   solver->refactor_l_dense_prefix_tried = 0;
   solver->refactor_l_dense_prefix_warm = 0u;
+  solver->egraph_refactor_calls = 0u;
   KLS_FREE_AND_NULL(solver->refactor_l_indices32);
   KLS_FREE_AND_NULL(solver->refactor_l_indices32_storage);
   KLS_FREE_AND_NULL(solver->refactor_l_sorted_indices32);
@@ -7436,6 +7443,7 @@ static void *kls_refactor_pool_worker_main(void *arg) {
        (~1ms per refactor) the futex round trips dominate dispatch. */
     unsigned long generation;
     unsigned spin = 0, gap_tick = 0;
+    int polled_budget = 0;
     uint64_t idle_start = 0, poll_until = 0;
     for (;;) {
       if (atomic_load_explicit(&pool->shutdown, memory_order_acquire)) {
@@ -7450,12 +7458,16 @@ static void *kls_refactor_pool_worker_main(void *arg) {
         if (kls_idle_gap_now() < poll_until) { kls_cpu_relax(); continue; }
         poll_until = 0;
       }
-      if (spin < pool->worker_spin_iters) {
+      if (!polled_budget && spin < pool->worker_spin_iters) {
         spin++;
         kls_cpu_relax();
         continue;
       }
-      if (kls_idle_gap_poll(&pool->idle_gap, &idle_start, &gap_tick)) continue;
+      if (!polled_budget &&
+          kls_idle_gap_poll(&pool->idle_gap, &idle_start, &gap_tick)) {
+        continue;
+      }
+      polled_budget = 1;
       pthread_mutex_lock(&shared->lock);
       while (!atomic_load_explicit(&pool->shutdown, memory_order_acquire) &&
              atomic_load_explicit(&pool->generation, memory_order_acquire) ==
@@ -7463,7 +7475,9 @@ static void *kls_refactor_pool_worker_main(void *arg) {
         kls_idle_gap_wait(&pool->idle_gap, &pool->work_cond, &shared->lock, &poll_until);
       }
       pthread_mutex_unlock(&shared->lock);
-      spin = 0; gap_tick = 0; idle_start = 0;
+      if (!poll_until) {
+        spin = 0; gap_tick = 0; idle_start = 0; polled_budget = 0;
+      }
     }
     seen_generation = generation;
 
@@ -14464,12 +14478,22 @@ static int private_solve_body(kls_solver *solver,
     kls_tiny_singleton_cached_ready(solver, nrhs);
   const double start = unmeasured_tiny_singleton
     ? 0.0 : kls_now_seconds();
-  /* Both one-block transpose executors consume authoritative packed values.
-     Other consumers retain publication, charged to the solve. */
+  /* One-block transpose executors and adopted multi-block PTS transpose solves
+     consume authoritative packed values directly. Other consumers retain
+     publication, charged to the solve (lazily if a PTS attempt declines). */
+  const int packed_transpose_consumer =
+    nrhs == 1 &&
+    ((solver->orientation == KLS_ORIENTATION_TRANSPOSE) != !!transpose) &&
+    solver->n > 1 &&
+    (solver->symbolic->nblocks == 1 ||
+     (kls_pts_tsolve_adopted(solver) &&
+      solver->egraph_pool != NULL &&
+      !solver->observed_parallel.active &&
+      solver->observed_parallel.choice != 1 &&
+      (solver->stats.last_refactor_path == KLS_REFACTOR_PATH_EGRAPH ||
+       solver->stats.last_refactor_path == KLS_REFACTOR_PATH_POOL)));
   if ((solver->refactor_l_packed_valid || solver->refactor_u_packed_valid) &&
-      !(nrhs == 1 &&
-        ((solver->orientation == KLS_ORIENTATION_TRANSPOSE) != !!transpose) &&
-        solver->n > 1 && solver->symbolic->nblocks == 1)) {
+      !packed_transpose_consumer) {
     kls_sync_authoritative_packed_l_values(solver);
     kls_sync_authoritative_packed_u_values(solver);
   }
@@ -14910,6 +14934,13 @@ static int private_solve_body(kls_solver *solver,
         tsolve_start = 0.0;
       }
     }
+  }
+  if (!ok &&
+      (solver->refactor_l_packed_valid || solver->refactor_u_packed_valid) &&
+      !(nrhs == 1 && kernel_transpose && solver->n > 1 &&
+        solver->symbolic->nblocks == 1)) {
+    kls_sync_authoritative_packed_l_values(solver);
+    kls_sync_authoritative_packed_u_values(solver);
   }
   if (ok) {
     /* solved by the subtree arm (or its serial completion) */

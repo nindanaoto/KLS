@@ -117,6 +117,16 @@ int main(void) {
     assert(!atomic_load(&q.nap_count));
     for(int i=0;i<KLS_IDLE_GAP_HISTORY;++i) feed(&p,1000000);
     assert(atomic_load(&p.budget_ns) && !atomic_load(&p.nap_count));
+    /* Mixed short gaps with repeated tail pauses beyond the polling budget
+       keep the short-gap budget while adding a bounded window for the tail. */
+    kls_idle_gap r={0};
+    for(int i=0;i<KLS_IDLE_GAP_HISTORY;++i)
+      feed(&r, i < KLS_IDLE_GAP_HISTORY - 3 ? 2000000 : 28000000);
+    const uint64_t rb=atomic_load(&r.budget_ns);
+    assert(rb>=3000000 && rb<=6000000);
+    assert(atomic_load(&r.nap_count)==1u);
+    assert(atomic_load(&r.nap_at[0])>rb && atomic_load(&r.nap_at[0])<28000000);
+    assert(atomic_load(&r.nap_until[0])>28000000);
   }
   return 0;
 }
