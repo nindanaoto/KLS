@@ -735,9 +735,14 @@ struct kls_solver {
   int snb_decision;      /* 0 undecided, 1 adopted, -1 rejected */
   /* Minimum-fill candidate the analysis left unexamined because it cost
      more than a one-shot caller should pay: 1 waiting for the caller's
-     refactorizations to fund it, 2 settled. */
+     refactorizations to fund it, 2 settled, 3 verifying parallel candidate
+     against incumbent steady-state per-call time. */
   int deferred_order_state;
   double deferred_order_observed, deferred_order_setup;
+  unsigned deferred_order_calls, deferred_order_steady_calls;
+  double deferred_order_steady_seconds;
+  double deferred_order_incumbent_per_call;
+  kls_options deferred_order_incumbent_options;
   int snb_retrial;       /* near-miss rejection: 0 none, 1 armed for a
                             steady re-trial, 2 concluded, 3 armed for
                             the confirming sample of a small win */
@@ -8890,6 +8895,10 @@ int kls_analyze_csc(kls_solver *solver,
     solver->options.ordering == KLS_ORDERING_AUTO ? 1 : 0;
   solver->deferred_order_observed = 0.0;
   solver->deferred_order_setup = 0.0;
+  solver->deferred_order_calls = 0u;
+  solver->deferred_order_steady_calls = 0u;
+  solver->deferred_order_steady_seconds = 0.0;
+  solver->deferred_order_incumbent_per_call = 0.0;
   const double input_pattern_start = kls_now_seconds();
   solver->private_original = private_original_input_pattern(
       index_type, n, col_ptr, row_idx, index_base, 0);
@@ -8993,6 +9002,10 @@ int kls_analyze_csr(kls_solver *solver,
     solver->options.ordering == KLS_ORDERING_AUTO ? 1 : 0;
   solver->deferred_order_observed = 0.0;
   solver->deferred_order_setup = 0.0;
+  solver->deferred_order_calls = 0u;
+  solver->deferred_order_steady_calls = 0u;
+  solver->deferred_order_steady_seconds = 0.0;
+  solver->deferred_order_incumbent_per_call = 0.0;
   const double input_pattern_start = kls_now_seconds();
   solver->private_original = private_original_input_pattern(
       index_type, n, row_ptr, col_idx, index_base, 1);
@@ -16847,12 +16860,51 @@ KLS_REPLAY_TEXT int kls_refactor_solve(kls_solver *s, const double *values, int6
    same ten percent the analysis-time promotion asks for. Otherwise, or when
    the new factorization fails, the original analysis is rebuilt. */
 #define KLS_DEFERRED_ORDER_RENT 4.0
+/* A parallel trial must also verify steady-state runtime (risking a revert
+   that pays setup twice), so require a proportionally larger observed rent
+   before funding it. */
+#define KLS_DEFERRED_ORDER_PARALLEL_RENT 16.0
+#define KLS_DEFERRED_ORDER_PARALLEL_WARM 80u
 static int kls_deferred_order_analyze(kls_solver *s, const int64_t *p,
     const int64_t *rows, int64_t n, int csr, const kls_options *options) {
   return csr
     ? kls_analyze_csr(s, KLS_INDEX_INT64, n, p, rows, 0, options)
     : kls_analyze_csc(s, KLS_INDEX_INT64, n, p, rows, 0, options);
 }
+static void kls_deferred_order_preserve_changing(kls_solver *s,
+                                                 int unchanged_before) {
+  /* The factorization above re-armed the unchanged-values cache with the
+     values this very call is about to refactor; a caller whose values were
+     already known to change every call keeps that knowledge. */
+  if (unchanged_before < 0 && s->unchanged_refactor_state >= 0) {
+    KLS_FREE_AND_NULL(s->refactor_input_snapshot);
+    s->refactor_input_snapshot_valid = 0;
+    s->unchanged_refactor_state = -1;
+  }
+}
+
+static void kls_deferred_order_revert(kls_solver *s, const double *values) {
+  s->deferred_order_state = 2;
+  const private_original_operator *a = s->private_original;
+  if (a == NULL || a->p == NULL || a->rows == NULL || s->symbolic == NULL) return;
+  const int64_t n = (int64_t)a->n;
+  const size_t nnz = a->nnz;
+  const int csr = s->input_format == KLS_INPUT_CSR;
+  const int unchanged_before = s->unchanged_refactor_state;
+  const kls_options incumbent = s->deferred_order_incumbent_options;
+  int64_t *p = (int64_t *)malloc(((size_t)n + 1u) * sizeof(*p));
+  int64_t *rows = (int64_t *)malloc((nnz ? nnz : 1u) * sizeof(*rows));
+  if (p == NULL || rows == NULL) { free(p); free(rows); return; }
+  for (int64_t j = 0; j <= n; ++j) p[j] = (int64_t)a->p[j];
+  for (size_t k = 0; k < nnz; ++k) rows[k] = (int64_t)a->rows[k];
+  if (kls_deferred_order_analyze(s, p, rows, n, csr, &incumbent) == KLS_OK) {
+    (void)kls_factor(s, values);
+  }
+  s->deferred_order_state = 2;
+  kls_deferred_order_preserve_changing(s, unchanged_before);
+  free(p); free(rows);
+}
+
 static void kls_deferred_order_step(kls_solver *s, const double *values) {
   s->deferred_order_state = 2;
   const private_original_operator *a = s->private_original;
@@ -16863,8 +16915,13 @@ static void kls_deferred_order_step(kls_solver *s, const double *values) {
   const double incumbent_flops = s->stats.estimated_flops;
   const int unchanged_before = s->unchanged_refactor_state;
   const kls_options incumbent = s->options;
-  int64_t *p = malloc(((size_t)n + 1u) * sizeof(*p));
-  int64_t *rows = malloc((nnz ? nnz : 1u) * sizeof(*rows));
+  const int parallel_verify =
+    incumbent.threads >= 2 && s->deferred_order_steady_calls > 0u;
+  const double incumbent_per_call = parallel_verify
+    ? s->deferred_order_steady_seconds / (double)s->deferred_order_steady_calls
+    : 0.0;
+  int64_t *p = (int64_t *)malloc(((size_t)n + 1u) * sizeof(*p));
+  int64_t *rows = (int64_t *)malloc((nnz ? nnz : 1u) * sizeof(*rows));
   if (p == NULL || rows == NULL || !(incumbent_flops > 0.0)) { free(p); free(rows); return; }
   for (int64_t j = 0; j <= n; ++j) p[j] = (int64_t)a->p[j];
   for (size_t k = 0; k < nnz; ++k) rows[k] = (int64_t)a->rows[k];
@@ -16877,16 +16934,20 @@ static void kls_deferred_order_step(kls_solver *s, const double *values) {
   if (!kept) {
     if (kls_deferred_order_analyze(s, p, rows, n, csr, &incumbent) == KLS_OK)
       (void)kls_factor(s, values);
+    s->deferred_order_state = 2;
+  } else if (parallel_verify && incumbent_per_call > 0.0) {
+    /* On parallel workers, lower flop count alone can still lose to a deeper
+       elimination tree. Verify steady-state per-call time before keeping. */
+    s->deferred_order_state = 3;
+    s->deferred_order_incumbent_per_call = incumbent_per_call;
+    s->deferred_order_incumbent_options = incumbent;
+    s->deferred_order_calls = 0u;
+    s->deferred_order_steady_calls = 0u;
+    s->deferred_order_steady_seconds = 0.0;
+  } else {
+    s->deferred_order_state = 2;
   }
-  s->deferred_order_state = 2;
-  /* The factorization above re-armed the unchanged-values cache with the
-     values this very call is about to refactor; a caller whose values were
-     already known to change every call keeps that knowledge. */
-  if (unchanged_before < 0 && s->unchanged_refactor_state >= 0) {
-    KLS_FREE_AND_NULL(s->refactor_input_snapshot);
-    s->refactor_input_snapshot_valid = 0;
-    s->unchanged_refactor_state = -1;
-  }
+  kls_deferred_order_preserve_changing(s, unchanged_before);
   free(p); free(rows);
 }
 
@@ -16896,15 +16957,36 @@ __attribute__((noinline))
 static int kls_refactor_solve_full(kls_solver *s, const double *values,
     int64_t nrhs, const double *b, int64_t ldb, double *x, int64_t ldx) {
   if (s) s->fast_lane_route=0;
-  const double deferred_start =
-    s && s->deferred_order_state==1 && !s->private_caller_depth ? kls_now_seconds() : 0.0;
+  const int deferred_state_before =
+    s && !s->private_caller_depth ? s->deferred_order_state : 0;
+  double deferred_start =
+    (deferred_state_before == 1 || deferred_state_before == 3)
+      ? kls_now_seconds() : 0.0;
   if (deferred_start > 0.0) {
-    if (s->deferred_order_setup <= 0.0)
-      s->deferred_order_setup = s->stats.analysis_seconds + s->stats.factor_seconds;
-    if (s->options.threads < 2 && s->deferred_order_setup > 0.0 &&
-        s->deferred_order_observed >=
-          KLS_DEFERRED_ORDER_RENT * s->deferred_order_setup && nrhs >= 1)
-      kls_deferred_order_step(s, values);
+    if (deferred_state_before == 1) {
+      if (s->deferred_order_setup <= 0.0)
+        s->deferred_order_setup = s->stats.analysis_seconds + s->stats.factor_seconds;
+      const int ready = s->options.threads < 2
+        ? 1 : (s->deferred_order_steady_calls >= 32u);
+      const double rent = s->options.threads < 2
+        ? KLS_DEFERRED_ORDER_RENT : KLS_DEFERRED_ORDER_PARALLEL_RENT;
+      if (ready && s->deferred_order_setup > 0.0 &&
+          s->deferred_order_observed >= rent * s->deferred_order_setup &&
+          nrhs >= 1) {
+        kls_deferred_order_step(s, values);
+        deferred_start = 0.0;
+      }
+    } else if (deferred_state_before == 3 &&
+               s->deferred_order_steady_calls >= 64u && nrhs >= 1) {
+      const double cand_per_call =
+        s->deferred_order_steady_seconds / (double)s->deferred_order_steady_calls;
+      if (cand_per_call <= s->deferred_order_incumbent_per_call) {
+        s->deferred_order_state = 2;
+      } else {
+        kls_deferred_order_revert(s, values);
+      }
+      deferred_start = 0.0;
+    }
   }
   /* The frame belongs to this call, including nested recovery. */
   double *const frame=private_caller_frame_acquire(s,nrhs);
@@ -16947,7 +17029,8 @@ static int kls_refactor_solve_full(kls_solver *s, const double *values,
       !s->private_caller_depth &&
       s->accuracy_policy==KLS_ACCURACY_APPLICATION_MANAGED &&
       !s->observed_parallel.active && s->observed_parallel.choice<=0 &&
-      !kls_observed_parallel_pending(s) && s->deferred_order_state!=1 &&
+      !kls_observed_parallel_pending(s) &&
+      s->deferred_order_state != 1 && s->deferred_order_state != 3 &&
       s->snb_auto.choice<=0 && !s->native_i16_policy.active) {
     if (s->fast_lane_streak<KLS_FAST_LANE_STREAK) ++s->fast_lane_streak;
     if (s->fast_lane_streak>=KLS_FAST_LANE_STREAK) {
@@ -16956,8 +17039,23 @@ static int kls_refactor_solve_full(kls_solver *s, const double *values,
   } else {
     s->fast_lane_armed=0;s->fast_lane_streak=0;
   }
-  if (deferred_start > 0.0 && s->deferred_order_state==1)
-    s->deferred_order_observed += kls_now_seconds() - deferred_start;
+  if (deferred_start > 0.0 && status == KLS_OK) {
+    const double deferred_elapsed = kls_now_seconds() - deferred_start;
+    if (s->deferred_order_state == 1) {
+      s->deferred_order_observed += deferred_elapsed;
+      if (s->options.threads >= 2 && s->unchanged_refactor_state < 0) {
+        if (++s->deferred_order_calls > KLS_DEFERRED_ORDER_PARALLEL_WARM) {
+          s->deferred_order_steady_seconds += deferred_elapsed;
+          ++s->deferred_order_steady_calls;
+        }
+      }
+    } else if (s->deferred_order_state == 3 && s->unchanged_refactor_state < 0) {
+      if (++s->deferred_order_calls > KLS_DEFERRED_ORDER_PARALLEL_WARM) {
+        s->deferred_order_steady_seconds += deferred_elapsed;
+        ++s->deferred_order_steady_calls;
+      }
+    }
+  }
   if (status != KLS_OK) s->verified_rhs_valid = 0;
   if (status == KLS_OK)
     for (int64_t k=0;k<nrhs;++k)

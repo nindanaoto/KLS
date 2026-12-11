@@ -12040,6 +12040,12 @@ static int kls_choose_symbolic_inner(UF_long n,
 #ifdef KLS_POLICY_REUSE_EVENT
     KLS_POLICY_REUSE_EVENT(seed_symbolic);
 #endif
+    if (options->threads >= 2 && seed_status == KLS_OK && seed_symbolic != NULL) {
+      const double seed_score = symbolic_score(seed_symbolic);
+      if (isfinite(seed_score) && seed_score > 2.0 * (double)col_ptr[n]) {
+        kls_serial_candidate_deferred = 1;
+      }
+    }
     *symbolic_out=seed_symbolic;*common_out=seed_common;
     *selected_ordering_out=KLS_ORDERING_AMD;*score_out=symbolic_score(seed_symbolic);
     kls_separator_analysis_move(separator_out,&seed_separator);return KLS_OK;

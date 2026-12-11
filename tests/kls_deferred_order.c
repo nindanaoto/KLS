@@ -74,5 +74,41 @@ int main(void) {
     assert(s->deferred_order_state==2);
     kls_destroy(s);
   }
+  /* Parallel deferred ordering verifies steady-state per-call time:
+     pass 0 simulates a faster candidate (kept), pass 1 simulates a slower
+     candidate (reverted cleanly to incumbent). */
+  for(int revert=0;revert<2;++revert) {
+    kls_solver *s=NULL;
+    kls_options o;
+    kls_default_options(&o);
+    o.threads=2;
+    assert(kls_create(&s)==KLS_OK);
+    assert(kls_set_accuracy_policy(s,KLS_ACCURACY_APPLICATION_MANAGED)==KLS_OK);
+    grid(0.0);
+    assert(kls_analyze_csc(s,KLS_INDEX_INT64,N,cp,ri,0,&o)==KLS_OK);
+    assert(kls_factor(s,av)==KLS_OK);
+    const kls_ordering before=s->stats.selected_ordering;
+    cycle(s,0.1);
+    s->deferred_order_state=1;
+    s->deferred_order_setup=1e-12;
+    s->deferred_order_observed=1.0;
+    s->deferred_order_calls=96u;
+    s->deferred_order_steady_calls=32u;
+    s->deferred_order_steady_seconds=revert ? 1e-6 : 32.0;
+    cycle(s,0.2);
+    if(s->deferred_order_state==3) {
+      s->deferred_order_calls=144u;
+      s->deferred_order_steady_calls=64u;
+      s->deferred_order_steady_seconds=revert ? 64.0 : 1e-6;
+      cycle(s,0.3);
+      assert(s->deferred_order_state==2);
+      if(revert) assert(s->stats.selected_ordering==before);
+      else assert(s->stats.selected_ordering==KLS_ORDERING_AMF3);
+    } else {
+      assert(s->deferred_order_state==2);
+    }
+    for(int k=0;k<10;++k)cycle(s,0.4+0.01*k);
+    kls_destroy(s);
+  }
   return 0;
 }
