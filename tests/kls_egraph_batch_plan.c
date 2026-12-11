@@ -148,6 +148,82 @@ static int check_component_prefix_lpt_fallback(void) {
   return 0;
 }
 
+static int check_panel_and_dense_prefix(void) {
+  /* Verify 2-way supernode panel updates match scalar column-by-column updates,
+     and verify dense L-prefix detection (after warmup) + contiguous scatter
+     match indexed scatter bit-for-bit. */
+  enum { N = 32, T = 7, TLEN = 12 };
+  double l_storage[T][T + TLEN];
+  double *l_values[T];
+  UF_long tli[TLEN];
+  int32_t tli32[TLEN];
+  for (int i = 0; i < TLEN; ++i) {
+    tli[i] = (UF_long)(T + 2 + i);
+    tli32[i] = (int32_t)tli[i];
+  }
+  for (int c = 0; c < T; ++c) {
+    l_values[c] = l_storage[c];
+    const int len = (T - 1 - c) + TLEN;
+    for (int r = 0; r < len; ++r) {
+      l_storage[c][r] = 0.03 * ((c + 1) * (r + 2) % 13) - 0.15;
+    }
+  }
+  double x_ref[N], ux_ref[T], x[N], ux[T];
+  for (int i = 0; i < N; ++i) x_ref[i] = x[i] = 0.1 * (i + 1) - 1.2;
+  for (int c = 0; c < T; ++c) {
+    const double u = x_ref[c];
+    x_ref[c] = 0.0;
+    ux_ref[c] = u;
+    int p = 0;
+    for (int r = c + 1; r < T; ++r) x_ref[r] -= l_storage[c][p++] * u;
+    for (int r = 0; r < TLEN; ++r) x_ref[tli[r]] -= l_storage[c][p++] * u;
+  }
+  kls_solver solver = {0};
+  memset(ux, 0, sizeof(ux));
+  CHECK(kls_snode_batch_consume_cached_apply(
+    &solver, l_values, ux, 0, x, 0, 0, T, tli, tli32, TLEN) == T);
+  for (int i = 0; i < T; ++i) CHECK(fabs(ux[i] - ux_ref[i]) < 1e-13);
+  for (int i = 0; i < N; ++i) CHECK(fabs(x[i] - x_ref[i]) < 1e-13);
+
+  enum { M = 24 };
+  int32_t rows0[10] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 15};
+  int32_t *li32[M] = {0};
+  li32[0] = rows0;
+  UF_long udep = 0, *uind[M] = {0}, block[M] = {0}, ranges[2] = {0, M};
+  UF_long llen[M] = {0}, ulen[M] = {0};
+  llen[0] = 10;
+  ulen[1] = 1;
+  uind[1] = &udep;
+  trilinos_klu_l_numeric numeric = {0};
+  trilinos_klu_l_symbolic symbolic = {0};
+  numeric.Llen = llen;
+  numeric.Ulen = ulen;
+  symbolic.R = ranges;
+  kls_solver s = {0};
+  s.n = M;
+  s.numeric = &numeric;
+  s.symbolic = &symbolic;
+  s.refactor_l_indices32 = li32;
+  s.refactor_u_indices = uind;
+  s.refactor_col_block = block;
+  for (unsigned w = 0; w < 32u; ++w) {
+    kls_build_l_dense_prefix(&s);
+    CHECK(s.refactor_l_dense_prefix == NULL);
+  }
+  kls_build_l_dense_prefix(&s);
+  CHECK(s.refactor_l_dense_prefix != NULL);
+  CHECK(s.refactor_l_dense_prefix[0] == 9);
+  double vals[10], x1[M], x2[M];
+  for (int i = 0; i < 10; ++i) vals[i] = 0.25 * (i + 1);
+  for (int i = 0; i < M; ++i) x1[i] = x2[i] = 1.5 * i;
+  kls_scatter_dense_prefix(&s, x1, (UF_long)s.refactor_l_dense_prefix[0],
+                           rows0, vals, 10, 2.5);
+  kls_scatter_subtract_refactor_i32(&s, x2, rows0, vals, 10, 2.5);
+  CHECK(memcmp(x1, x2, sizeof(x1)) == 0);
+  free(s.refactor_l_dense_prefix);
+  return 0;
+}
+
 static int check_padded_prefix(void) {
   enum { N = 80, WIDTH = 5, TAIL = 64 };
   UF_long run_of[N] = {0}, start[1], length[1] = {WIDTH};
@@ -385,6 +461,7 @@ int main(void) {
   CHECK(check_private_prefix() == 0);
   CHECK(check_component_prefix_contiguous() == 0);
   CHECK(check_component_prefix_lpt_fallback() == 0);
+  CHECK(check_panel_and_dense_prefix() == 0);
   puts("EGraph cached batch structural and fusion contracts passed");
   return 0;
 }

@@ -860,6 +860,9 @@ struct kls_solver {
                                    factor entry's prepared input */
   UF_long **refactor_l_indices;
   int32_t **refactor_l_indices32;
+  int32_t *refactor_l_dense_prefix;
+  int refactor_l_dense_prefix_tried;
+  unsigned refactor_l_dense_prefix_warm;
   int32_t *refactor_l_indices32_storage;
   int32_t **refactor_l_sorted_indices32;
   int32_t *refactor_l_sorted_indices32_storage;
@@ -1590,6 +1593,7 @@ typedef struct kls_egraph_refactor_shared {
   kls_egraph_refactor_kernel kernel;
   int single_unscaled_plain;
   int btf_unscaled_plain;
+  int btf_unscaled_dense_prefix;
   int thread_count;
   atomic_int stop;
   int invalid;
@@ -3009,6 +3013,9 @@ static void free_refactor_lu_pointer_cache(kls_solver *solver) {
   }
   kls_free_forest_map(solver);
   KLS_FREE_AND_NULL(solver->refactor_l_indices);
+  KLS_FREE_AND_NULL(solver->refactor_l_dense_prefix);
+  solver->refactor_l_dense_prefix_tried = 0;
+  solver->refactor_l_dense_prefix_warm = 0u;
   KLS_FREE_AND_NULL(solver->refactor_l_indices32);
   KLS_FREE_AND_NULL(solver->refactor_l_indices32_storage);
   KLS_FREE_AND_NULL(solver->refactor_l_sorted_indices32);
