@@ -1867,10 +1867,10 @@ static int kls_pts_transpose_solve_candidate(const kls_solver *solver) {
    atomic_direct_x is set, verifies finiteness of all n inputs and outputs in
    parallel before touching x_out and returns -1 on non-finite data.  Returns 0
    without touching x_out when the pool is busy. */
-static UF_long kls_pts_transpose_solve(kls_solver *solver,
-                                       const double *rhs_in,
-                                       double *x_out,
-                                       int atomic_direct_x) {
+static UF_long kls_pts_transpose_solve_io(kls_solver *solver,
+                                          const double *rhs_in,
+                                          double *x_out,
+                                          int atomic_direct_x) {
   const trilinos_klu_l_symbolic *symbolic = solver->symbolic;
   trilinos_klu_l_numeric *numeric = solver->numeric;
   kls_pts *pts = solver->pts;
@@ -2007,6 +2007,10 @@ static UF_long kls_pts_transpose_solve(kls_solver *solver,
     x_out[pnum[k]] = rs != NULL ? X[k] / rs[k] : X[k];
   }
   return 1;
+}
+
+static inline UF_long kls_pts_transpose_solve(kls_solver *solver, double *x) {
+  return kls_pts_transpose_solve_io(solver, x, x, 0);
 }
 
 /* KLU's threshold pivoting prefers the symbolic diagonal when it is at least

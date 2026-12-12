@@ -442,8 +442,21 @@ typedef struct kls_btf_l_descriptor {
 } kls_btf_l_descriptor;
 
 typedef struct {
+  int32_t col;       /* global column k */
+  int32_t k1;        /* block start R[block], or -1 for fallback dispatch */
+  uint32_t a_begin;  /* refactor_block_start[k] */
+  uint32_t a_end;    /* refactor_col_ptr[k + 1] */
+  uint32_t u_off;    /* offset in refactor_u_indices32_storage & packed U */
+  uint32_t u_len;    /* Ulen[k] */
+  uint32_t l_off;    /* offset in refactor_l_indices32_storage & packed L */
+  uint32_t l_len;    /* Llen[k] */
+} kls_prefix_col_desc;
+
+typedef struct {
   UF_long *offsets;
   UF_long *columns;
+  kls_prefix_col_desc *desc;
+  int desc_tried;
   UF_long count;
   UF_long scheduled;
   int threads;
@@ -890,6 +903,19 @@ struct kls_solver {
   double **refactor_u_packed_values;
   double *refactor_u_packed_storage;
   int refactor_u_packed_valid;
+  uint64_t *refactor_compact_l_meta;
+  const double *refactor_compact_l_storage;
+  const double *refactor_compact_u_storage;
+  const UF_long *refactor_compact_snode_run_end;
+  int refactor_compact_l_meta_tried;
+  kls_prefix_col_desc *refactor_sep_desc;
+  const UF_long *refactor_sep_desc_cols;
+  UF_long refactor_sep_desc_count;
+  int refactor_sep_desc_tried;
+  kls_prefix_col_desc *refactor_level_desc;
+  const UF_long *refactor_level_desc_cols;
+  UF_long refactor_level_desc_count;
+  int refactor_level_desc_tried;
 
   UF_long refactor_lu_pointer_count;
   int refactor_lu_pointer_egraph_certified;
@@ -2743,20 +2769,38 @@ kls_store_l_i32_avx512(double *restrict x,
                        double *restrict values,
                        UF_long length,
                        double pivot) {
-  const __m512d vp = _mm512_set1_pd(pivot);
+  const double ap = fabs(pivot);
+  const int use_recip = ap > 1e-150 && ap < 1e150;
+  const double inv_pivot = use_recip ? 1.0 / pivot : 0.0;
+  const __m512d vp = _mm512_set1_pd(use_recip ? inv_pivot : pivot);
   const __m512d zero = _mm512_setzero_pd();
   UF_long p = 0u;
-  for (; p + 8u <= length; p += 8u) {
-    const __m256i idx =
-      _mm256_loadu_si256((const __m256i *)(const void *)(rows + p));
-    const __m512d xv = _mm512_i32gather_pd(idx, x, 8);
-    _mm512_storeu_pd(values + p, _mm512_div_pd(xv, vp));
-    _mm512_i32scatter_pd(x, idx, zero, 8);
-  }
-  for (; p < length; ++p) {
-    const UF_long i = (UF_long)rows[p];
-    values[p] = x[i] / pivot;
-    x[i] = 0.0;
+  if (use_recip) {
+    for (; p + 8u <= length; p += 8u) {
+      const __m256i idx =
+        _mm256_loadu_si256((const __m256i *)(const void *)(rows + p));
+      const __m512d xv = _mm512_i32gather_pd(idx, x, 8);
+      _mm512_storeu_pd(values + p, _mm512_mul_pd(xv, vp));
+      _mm512_i32scatter_pd(x, idx, zero, 8);
+    }
+    for (; p < length; ++p) {
+      const UF_long i = (UF_long)rows[p];
+      values[p] = x[i] * inv_pivot;
+      x[i] = 0.0;
+    }
+  } else {
+    for (; p + 8u <= length; p += 8u) {
+      const __m256i idx =
+        _mm256_loadu_si256((const __m256i *)(const void *)(rows + p));
+      const __m512d xv = _mm512_i32gather_pd(idx, x, 8);
+      _mm512_storeu_pd(values + p, _mm512_div_pd(xv, vp));
+      _mm512_i32scatter_pd(x, idx, zero, 8);
+    }
+    for (; p < length; ++p) {
+      const UF_long i = (UF_long)rows[p];
+      values[p] = x[i] / pivot;
+      x[i] = 0.0;
+    }
   }
 }
 
@@ -3098,10 +3142,32 @@ static void free_refactor_map(kls_solver *solver) {
 }
 
 
+static void kls_free_refactor_compact_descs(kls_solver *solver) {
+  if (solver == NULL) {
+    return;
+  }
+  KLS_FREE_AND_NULL(solver->private_prefix.desc);
+  solver->private_prefix.desc_tried = 0;
+  KLS_FREE_AND_NULL(solver->refactor_compact_l_meta);
+  solver->refactor_compact_l_storage = NULL;
+  solver->refactor_compact_u_storage = NULL;
+  solver->refactor_compact_snode_run_end = NULL;
+  solver->refactor_compact_l_meta_tried = 0;
+  KLS_FREE_AND_NULL(solver->refactor_sep_desc);
+  solver->refactor_sep_desc_cols = NULL;
+  solver->refactor_sep_desc_count = 0;
+  solver->refactor_sep_desc_tried = 0;
+  KLS_FREE_AND_NULL(solver->refactor_level_desc);
+  solver->refactor_level_desc_cols = NULL;
+  solver->refactor_level_desc_count = 0;
+  solver->refactor_level_desc_tried = 0;
+}
+
 static void free_refactor_lu_pointer_cache(kls_solver *solver) {
   if (solver == NULL) {
     return;
   }
+  kls_free_refactor_compact_descs(solver);
   kls_free_forest_map(solver);
   KLS_FREE_AND_NULL(solver->refactor_l_indices);
   KLS_FREE_AND_NULL(solver->refactor_l_dense_prefix);
@@ -3457,6 +3523,7 @@ static void free_refactor_schedule(kls_solver *solver) {
   KLS_FREE_AND_NULL(solver->refactor_level_ptr);
   KLS_FREE_AND_NULL(solver->private_prefix.offsets);
   KLS_FREE_AND_NULL(solver->private_prefix.columns);
+  kls_free_refactor_compact_descs(solver);
   memset(&solver->private_prefix, 0, sizeof(solver->private_prefix));
   KLS_FREE_AND_NULL(solver->refactor_level_cols);
   KLS_FREE_AND_NULL(solver->refactor_level_thread_ptr);
@@ -15010,10 +15077,7 @@ static int private_solve_body(kls_solver *solver,
   if (tsolve_candidate) {
     if (tpts->tsolve_decision > 0) {
       tsolve_arm = 1;
-    } else if (kls_repeated_update_workload(&solver->options) ||
-               solver->egraph_refactor_calls >= 4u) {
-      /* Wait until the pool spin budget and core affinity have warmed up
-         before timing the 6-solve transpose tournament. */
+    } else {
       const int sample =
         tpts->tsolve_samples[0] + tpts->tsolve_samples[1];
       tsolve_arm = sample == 1 || sample == 2 || sample == 4;
@@ -15030,7 +15094,7 @@ static int private_solve_body(kls_solver *solver,
       const double *rhs_src = tsolve_direct_rhs_eligible ? b : x;
       double *x_dst = atomic_direct ? solver->direct_app_x_target : x;
       const UF_long t_res =
-        kls_pts_transpose_solve(solver, rhs_src, x_dst, atomic_direct);
+        kls_pts_transpose_solve_io(solver, rhs_src, x_dst, atomic_direct);
       if (t_res < 0) {
         solver->stats.solve_seconds = kls_now_seconds() - start;
         solver->stats.last_kernel_status = (int)solver->common.status;

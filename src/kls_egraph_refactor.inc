@@ -380,10 +380,20 @@ static inline void kls_egraph_store_l_column_from_workspace(
     } else
 #endif
     {
-      for (UF_long p = 0; p < length; ++p) {
-        const UF_long i = (UF_long)rows32[p];
-        values[p] = x[i] / pivot;
-        x[i] = 0.0;
+      const double ap = fabs(pivot);
+      if (length >= 2u && ap > 1e-150 && ap < 1e150) {
+        const double inv_pivot = 1.0 / pivot;
+        for (UF_long p = 0; p < length; ++p) {
+          const UF_long i = (UF_long)rows32[p];
+          values[p] = x[i] * inv_pivot;
+          x[i] = 0.0;
+        }
+      } else {
+        for (UF_long p = 0; p < length; ++p) {
+          const UF_long i = (UF_long)rows32[p];
+          values[p] = x[i] / pivot;
+          x[i] = 0.0;
+        }
       }
     }
     if (solver != NULL && solver->refactor_l_sorted_values != NULL &&
@@ -1589,7 +1599,7 @@ static int kls_egraph_refactor_single_unscaled_column(
   UF_long up = 0;
 
   const int snode_batches_allowed =
-    shared->snode_run_end != NULL;
+    shared->snode_run_end != NULL && ucol_len >= 2u;
 
   while (up < ucol_len) {
 
@@ -2186,7 +2196,7 @@ static int kls_egraph_refactor_single_scaled_column(
   UF_long up = 0;
 
   const int snode_batches_allowed =
-    shared->snode_run_end != NULL;
+    shared->snode_run_end != NULL && ucol_len >= 2u;
 
   while (up < ucol_len) {
 
@@ -2516,7 +2526,7 @@ static int kls_egraph_refactor_btf_unscaled_plain_cluster_column(
   const UF_long ucol_len = numeric->Ulen[k];
   const UF_long *restrict llen = numeric->Llen + k1;
   const int snode_batches_allowed =
-    shared->snode_run_end != NULL;
+    shared->snode_run_end != NULL && ucol_len >= 2u;
 
   kls_egraph_scatter_btf_unscaled_input(
     solver, shared->values, x, k1, solver->refactor_block_start[k],
@@ -2648,7 +2658,7 @@ static int kls_egraph_refactor_btf_unscaled_column(
   UF_long ucol_len = numeric->Ulen[k];
 
   const int snode_batches_allowed =
-    shared->snode_run_end != NULL;
+    shared->snode_run_end != NULL && ucol_len >= 2u;
   const UF_long *llen = numeric->Llen + k1;
 
   UF_long up = 0;
@@ -3398,7 +3408,7 @@ static int kls_egraph_refactor_column(kls_egraph_refactor_worker *worker,
   UF_long up = 0u;
 
   const int snode_batches_allowed =
-    shared->snode_run_end != NULL;
+    shared->snode_run_end != NULL && ucol_len >= 2u;
 
   while (up < ucol_len) {
 
@@ -4308,6 +4318,7 @@ static int kls_select_private_prefix(kls_solver *solver, UF_long count,
   if (plan->count != count || plan->threads != thread_count) {
     free(plan->columns);
     free(plan->offsets);
+    free(plan->desc);
     memset(plan, 0, sizeof(*plan));
     plan->threads = thread_count;
     plan->count = count;
@@ -4336,13 +4347,347 @@ static void kls_score_private_prefix(kls_private_prefix *plan,
   if (plan->samples == 16u) plan->choice = plan->wins >= 3u ? 1 : -1;
 }
 
+/* Build a shared 8-byte/col L-metadata table and 32-byte/col sequential
+   descriptor streams for cluster-phase BTF-unscaled execution once
+   authoritative packed LU storage and 32-bit index mirrors are resident.
+   Self-verifies every offset and falls back per-column for supernode batches,
+   off-block entries, or wide AVX-512 extraction columns. */
+static int kls_ensure_refactor_compact_l_meta(kls_solver *solver) {
+  const UF_long *snode_run_end = kls_refactor_snode_run_end(solver);
+  if (solver->refactor_compact_l_storage != solver->refactor_l_packed_storage ||
+      solver->refactor_compact_u_storage != solver->refactor_u_packed_storage ||
+      solver->refactor_compact_snode_run_end != snode_run_end) {
+    kls_free_refactor_compact_descs(solver);
+    solver->refactor_compact_l_storage = solver->refactor_l_packed_storage;
+    solver->refactor_compact_u_storage = solver->refactor_u_packed_storage;
+    solver->refactor_compact_snode_run_end = snode_run_end;
+  }
+  if (solver->refactor_compact_l_meta != NULL) {
+    return 1;
+  }
+  if (solver->refactor_compact_l_meta_tried) {
+    return 0;
+  }
+  solver->refactor_compact_l_meta_tried = 1;
+  const UF_long n = solver->n;
+  if (n <= 0 || n > (UF_long)INT32_MAX ||
+      solver->refactor_l_packed_values == NULL ||
+      solver->refactor_l_packed_storage == NULL ||
+      solver->refactor_u_packed_values == NULL ||
+      solver->refactor_u_packed_storage == NULL ||
+      solver->refactor_l_indices32 == NULL ||
+      solver->refactor_l_indices32_storage == NULL ||
+      solver->refactor_u_indices32 == NULL ||
+      solver->refactor_u_indices32_storage == NULL ||
+      solver->refactor_row_idx32 == NULL ||
+      solver->refactor_input_pos32 == NULL ||
+      solver->refactor_col_block == NULL ||
+      solver->refactor_col_ptr == NULL ||
+      solver->refactor_block_start == NULL ||
+      solver->symbolic == NULL || solver->numeric == NULL ||
+      solver->numeric->Offp == NULL || solver->numeric->Llen == NULL ||
+      solver->numeric->Ulen == NULL) {
+    return 0;
+  }
+  const double *l_stor = solver->refactor_l_packed_storage;
+  const int32_t *li_stor = solver->refactor_l_indices32_storage;
+  uint64_t *l_meta = (uint64_t *)calloc((size_t)n, sizeof(*l_meta));
+  if (l_meta == NULL) {
+    return 0;
+  }
+  for (UF_long col = 0; col < n; ++col) {
+    const UF_long ll = solver->numeric->Llen[col];
+    if (ll == 0u) continue;
+    if (ll > (UF_long)UINT32_MAX ||
+        solver->refactor_l_packed_values[col] == NULL ||
+        solver->refactor_l_indices32[col] == NULL) {
+      free(l_meta);
+      return 0;
+    }
+    const ptrdiff_t lv_off = solver->refactor_l_packed_values[col] - l_stor;
+    const ptrdiff_t li_off = solver->refactor_l_indices32[col] - li_stor;
+    if (lv_off < 0 || lv_off != li_off || (uintmax_t)lv_off > UINT32_MAX) {
+      free(l_meta);
+      return 0;
+    }
+    l_meta[col] = (uint64_t)(uint32_t)lv_off | ((uint64_t)(uint32_t)ll << 32);
+  }
+  solver->refactor_compact_l_meta = l_meta;
+  return 1;
+}
+
+static kls_prefix_col_desc *kls_build_compact_col_descs(
+  const kls_solver *solver,
+  const UF_long *columns,
+  UF_long total_cols) {
+  if (total_cols <= 0 || columns == NULL ||
+      solver->refactor_compact_l_meta == NULL) {
+    return NULL;
+  }
+  const UF_long n = solver->n;
+  const uint64_t *l_meta = solver->refactor_compact_l_meta;
+  const double *u_stor = solver->refactor_u_packed_storage;
+  const int32_t *ui_stor = solver->refactor_u_indices32_storage;
+  const UF_long *snode_run_end = solver->refactor_compact_snode_run_end;
+  kls_prefix_col_desc *desc =
+    (kls_prefix_col_desc *)malloc((size_t)total_cols * sizeof(*desc));
+  if (desc == NULL) {
+    return NULL;
+  }
+  for (UF_long p = 0; p < total_cols; ++p) {
+    const UF_long col = columns[p];
+    if (col < 0 || col >= n) {
+      free(desc);
+      return NULL;
+    }
+    const UF_long block = solver->refactor_col_block[col];
+    const UF_long k1 = solver->symbolic->R[block];
+    const UF_long nk = solver->symbolic->R[block + 1u] - k1;
+    const UF_long a0 = solver->refactor_block_start[col];
+    const UF_long a1 = solver->refactor_col_ptr[col + 1u];
+    const UF_long ul = solver->numeric->Ulen[col];
+    const UF_long ll = solver->numeric->Llen[col];
+    const int has_off =
+      solver->numeric->Offp[col] < solver->numeric->Offp[col + 1u];
+    kls_prefix_col_desc d;
+    memset(&d, 0, sizeof(d));
+    d.col = (int32_t)col;
+    if (nk <= 1u || has_off || ll >= 64u ||
+        a0 > (UF_long)UINT32_MAX || a1 > (UF_long)UINT32_MAX ||
+        ul > (UF_long)UINT32_MAX || ll > (UF_long)UINT32_MAX) {
+      d.k1 = -1;
+      desc[p] = d;
+      continue;
+    }
+    uint32_t u_off = 0u;
+    if (ul > 0u) {
+      if (solver->refactor_u_packed_values[col] == NULL ||
+          solver->refactor_u_indices32[col] == NULL) {
+        free(desc);
+        return NULL;
+      }
+      const ptrdiff_t uv_off = solver->refactor_u_packed_values[col] - u_stor;
+      const ptrdiff_t ui_off = solver->refactor_u_indices32[col] - ui_stor;
+      if (uv_off < 0 || uv_off != ui_off || (uintmax_t)uv_off > UINT32_MAX) {
+        free(desc);
+        return NULL;
+      }
+      u_off = (uint32_t)uv_off;
+      if (snode_run_end != NULL && ul >= 2u &&
+          solver->refactor_l_indices != NULL &&
+          solver->refactor_u_indices != NULL) {
+        const int32_t *ui = ui_stor + u_off;
+        int uses_snode = 0;
+        for (UF_long up = 0u; up < ul; ++up) {
+          const UF_long j = (UF_long)ui[up];
+          if (snode_run_end[k1 + j] > k1 + j + 1u &&
+              kls_snode_cached_batch_length(
+                solver, solver->refactor_l_indices,
+                solver->numeric->Llen + k1, solver->refactor_u_indices[col],
+                ui, ul, up, k1, col - k1, snode_run_end) != 0u) {
+            uses_snode = 1;
+            break;
+          }
+        }
+        if (uses_snode) {
+          d.k1 = -1;
+          desc[p] = d;
+          continue;
+        }
+      }
+    }
+    d.k1 = (int32_t)k1;
+    d.a_begin = (uint32_t)a0;
+    d.a_end = (uint32_t)a1;
+    d.u_off = u_off;
+    d.u_len = (uint32_t)ul;
+    d.l_off = (uint32_t)l_meta[col];
+    d.l_len = (uint32_t)ll;
+    desc[p] = d;
+  }
+  return desc;
+}
+
+static void kls_build_private_prefix_compact(kls_solver *solver) {
+  if (!kls_ensure_refactor_compact_l_meta(solver)) {
+    return;
+  }
+  kls_private_prefix *plan = &solver->private_prefix;
+  if (plan->desc != NULL || plan->desc_tried) {
+    return;
+  }
+  plan->desc_tried = 1;
+  const UF_long total_cols = plan->offsets != NULL
+    ? plan->offsets[plan->threads] : 0;
+  plan->desc = kls_build_compact_col_descs(solver, plan->columns, total_cols);
+}
+
+static void kls_ensure_compact_sep_desc(kls_solver *solver,
+                                        const UF_long *cols,
+                                        UF_long count) {
+  if (!kls_ensure_refactor_compact_l_meta(solver) || cols == NULL || count <= 0) {
+    return;
+  }
+  if (solver->refactor_sep_desc_cols == cols &&
+      solver->refactor_sep_desc_count == count &&
+      (solver->refactor_sep_desc != NULL || solver->refactor_sep_desc_tried)) {
+    return;
+  }
+  KLS_FREE_AND_NULL(solver->refactor_sep_desc);
+  solver->refactor_sep_desc_cols = cols;
+  solver->refactor_sep_desc_count = count;
+  solver->refactor_sep_desc_tried = 1;
+  solver->refactor_sep_desc = kls_build_compact_col_descs(solver, cols, count);
+}
+
+static void kls_ensure_compact_level_desc(kls_solver *solver,
+                                          const UF_long *cols,
+                                          UF_long count) {
+  if (!kls_ensure_refactor_compact_l_meta(solver) || cols == NULL || count <= 0) {
+    return;
+  }
+  if (solver->refactor_level_desc_cols == cols &&
+      solver->refactor_level_desc_count == count &&
+      (solver->refactor_level_desc != NULL || solver->refactor_level_desc_tried)) {
+    return;
+  }
+  KLS_FREE_AND_NULL(solver->refactor_level_desc);
+  solver->refactor_level_desc_cols = cols;
+  solver->refactor_level_desc_count = count;
+  solver->refactor_level_desc_tried = 1;
+  solver->refactor_level_desc = kls_build_compact_col_descs(solver, cols, count);
+}
+
+static KLS_ALWAYS_INLINE int kls_egraph_compact_desc_ready(
+  const kls_egraph_refactor_shared *shared) {
+  const kls_solver *solver = shared->solver;
+  return solver->refactor_compact_l_meta != NULL &&
+    shared->kernel == KLS_EGRAPH_REFACTOR_KERNEL_BTF_UNSCALED &&
+    shared->btf_unscaled_plain &&
+    shared->udiag_recip == NULL &&
+    solver->dense_tail_cols == 0u && !solver->padded_active &&
+    solver->refactor_l_sorted_values == NULL &&
+    solver->refactor_l_values == solver->refactor_l_packed_values &&
+    solver->refactor_u_values == solver->refactor_u_packed_values &&
+    solver->refactor_compact_l_storage == solver->refactor_l_packed_storage &&
+    solver->refactor_compact_u_storage == solver->refactor_u_packed_storage &&
+    solver->refactor_compact_snode_run_end == shared->snode_run_end;
+}
+
+static KLS_ALWAYS_INLINE void kls_egraph_run_compact_desc_range(
+  kls_egraph_refactor_worker *worker,
+  const kls_prefix_col_desc *restrict descs,
+  UF_long p_begin,
+  UF_long p_end,
+  atomic_uint *pdone,
+  unsigned int pgen) {
+  kls_egraph_refactor_shared *shared = worker->shared;
+  const kls_solver *solver = shared->solver;
+  const uint64_t *restrict l_meta = solver->refactor_compact_l_meta;
+  const int32_t *restrict row_idx32 = solver->refactor_row_idx32;
+  const int32_t *restrict input_pos32 = solver->refactor_input_pos32;
+  const double *restrict values = shared->values;
+  const int32_t *restrict base_ui32 = solver->refactor_u_indices32_storage;
+  const int32_t *restrict base_li32 = solver->refactor_l_indices32_storage;
+  const int32_t *restrict dense_prefix =
+    shared->btf_unscaled_dense_prefix ? solver->refactor_l_dense_prefix
+                                      : NULL;
+  double *restrict base_ux = solver->refactor_u_packed_storage;
+  double *restrict base_lx = solver->refactor_l_packed_storage;
+  double *restrict udiag = (double *)solver->numeric->Udiag;
+  double *restrict x = worker->x;
+  for (UF_long p = p_begin; p < p_end; ++p) {
+    const kls_prefix_col_desc d = descs[p];
+    if (d.k1 < 0) {
+      if (!kls_egraph_refactor_dispatch_column(worker, (UF_long)d.col, 0)) break;
+      if (pdone != NULL) {
+        atomic_store_explicit(&pdone[d.col], pgen, memory_order_release);
+      }
+      continue;
+    }
+    const UF_long k1 = (UF_long)d.k1;
+    const UF_long local_k = (UF_long)d.col - k1;
+    for (uint32_t a = d.a_begin; a < d.a_end; ++a) {
+      x[(UF_long)row_idx32[a] - k1] = values[(UF_long)input_pos32[a]];
+    }
+    const int32_t *restrict ui = base_ui32 + d.u_off;
+    double *restrict ux = base_ux + d.u_off;
+    const uint32_t ulen = d.u_len;
+    for (uint32_t up = 0u; up < ulen; ++up) {
+      const UF_long j = (UF_long)ui[up];
+      const double ujk = x[j];
+      x[j] = 0.0;
+      ux[up] = ujk;
+      if (ujk != 0.0) {
+        const uint64_t lm = l_meta[k1 + j];
+        const uint32_t loff = (uint32_t)lm;
+        const uint32_t jlen = (uint32_t)(lm >> 32);
+        const int32_t *restrict jli = base_li32 + loff;
+        const double *restrict jlx = base_lx + loff;
+        if (jlen < 8u) {
+          for (uint32_t lp = 0u; lp < jlen; ++lp) {
+            x[(UF_long)jli[lp]] -= ujk * jlx[lp];
+          }
+        } else if (dense_prefix != NULL) {
+          kls_scatter_dense_prefix(
+            solver, x, (UF_long)dense_prefix[k1 + j], jli, jlx,
+            (UF_long)jlen, ujk);
+        } else {
+          kls_scatter_subtract_refactor_i32(
+            solver, x, jli, jlx, (UF_long)jlen, ujk);
+        }
+      }
+    }
+    const double ukk = x[local_k];
+    x[local_k] = 0.0;
+    if (ukk == 0.0) {
+      kls_egraph_refactor_record_singular(shared, (UF_long)d.col,
+                                          solver->symbolic->Q[d.col]);
+      if (solver->common.halt_if_singular) break;
+    }
+    udiag[d.col] = ukk;
+    const uint32_t llen = d.l_len;
+    if (llen > 0u) {
+      const int32_t *restrict li = base_li32 + d.l_off;
+      double *restrict lx = base_lx + d.l_off;
+      const double ap = fabs(ukk);
+      if (llen >= 2u && ap > 1e-150 && ap < 1e150) {
+        const double inv = 1.0 / ukk;
+        for (uint32_t lp = 0u; lp < llen; ++lp) {
+          const UF_long r = (UF_long)li[lp];
+          lx[lp] = x[r] * inv;
+          x[r] = 0.0;
+        }
+      } else {
+        for (uint32_t lp = 0u; lp < llen; ++lp) {
+          const UF_long r = (UF_long)li[lp];
+          lx[lp] = x[r] / ukk;
+          x[r] = 0.0;
+        }
+      }
+    }
+    if (pdone != NULL) {
+      atomic_store_explicit(&pdone[d.col], pgen, memory_order_release);
+    }
+  }
+}
+
 static void kls_run_private_prefix(kls_egraph_refactor_worker *worker) {
   kls_egraph_refactor_shared *shared = worker->shared;
-  const kls_private_prefix *plan = &shared->solver->private_prefix;
-  for (UF_long p = plan->offsets[worker->tid]; p < plan->offsets[worker->tid + 1]; ++p) {
-    const UF_long col = plan->columns[p];
-    if (!kls_egraph_refactor_dispatch_column(worker, col, 0)) break;
-    if (!shared->cluster_done_premarked) kls_egraph_refactor_mark_done(shared, col);
+  const kls_solver *solver = shared->solver;
+  const kls_private_prefix *plan = &solver->private_prefix;
+  if (plan->desc != NULL && kls_egraph_compact_desc_ready(shared)) {
+    atomic_uint *const pdone =
+      shared->cluster_done_premarked ? NULL : shared->pipeline_done;
+    kls_egraph_run_compact_desc_range(
+      worker, plan->desc, plan->offsets[worker->tid],
+      plan->offsets[worker->tid + 1], pdone, shared->pipeline_generation);
+  } else {
+    for (UF_long p = plan->offsets[worker->tid]; p < plan->offsets[worker->tid + 1]; ++p) {
+      const UF_long col = plan->columns[p];
+      if (!kls_egraph_refactor_dispatch_column(worker, col, 0)) break;
+      if (!shared->cluster_done_premarked) kls_egraph_refactor_mark_done(shared, col);
+    }
   }
   kls_egraph_cluster_barrier_wait(worker);
   if (plan->scheduled) return;
@@ -4466,19 +4811,30 @@ static void kls_egraph_refactor_worker_run(kls_egraph_refactor_worker *worker) {
     if (begin <= end &&
         end <= separator_private_column_count &&
         !kls_egraph_refactor_should_stop(shared)) {
-      for (UF_long pos = begin; pos < end; ++pos) {
-        const UF_long col = separator_private_cols[pos];
-        if (col >= solver->n ||
-            !kls_egraph_refactor_dispatch_column(worker, col, 0)) {
-          if (!kls_egraph_refactor_should_stop(shared)) {
-            kls_egraph_refactor_record_invalid(shared);
+      if (solver->refactor_sep_desc != NULL &&
+          solver->refactor_sep_desc_cols == separator_private_cols &&
+          end <= solver->refactor_sep_desc_count &&
+          kls_egraph_compact_desc_ready(shared)) {
+        atomic_uint *const pdone =
+          shared->cluster_done_premarked ? NULL : direct_cluster_done;
+        kls_egraph_run_compact_desc_range(
+          worker, solver->refactor_sep_desc, begin, end, pdone,
+          direct_cluster_generation);
+      } else {
+        for (UF_long pos = begin; pos < end; ++pos) {
+          const UF_long col = separator_private_cols[pos];
+          if (col >= solver->n ||
+              !kls_egraph_refactor_dispatch_column(worker, col, 0)) {
+            if (!kls_egraph_refactor_should_stop(shared)) {
+              kls_egraph_refactor_record_invalid(shared);
+            }
+            break;
           }
-          break;
-        }
-        if (!shared->cluster_done_premarked) {
-          atomic_store_explicit(&direct_cluster_done[col],
-                                direct_cluster_generation,
-                                memory_order_release);
+          if (!shared->cluster_done_premarked) {
+            atomic_store_explicit(&direct_cluster_done[col],
+                                  direct_cluster_generation,
+                                  memory_order_release);
+          }
         }
       }
     } else if (begin > end ||
@@ -4561,6 +4917,13 @@ static void kls_egraph_refactor_worker_run(kls_egraph_refactor_worker *worker) {
       kls_egraph_cluster_barrier_wait(worker);
     }
   } else {
+    const int use_compact_levels =
+      solver->refactor_level_desc != NULL &&
+      solver->refactor_level_desc_cols == solver->refactor_level_cols &&
+      cluster_levels > 0u &&
+      solver->refactor_level_ptr[cluster_levels] <=
+        solver->refactor_level_desc_count &&
+      kls_egraph_compact_desc_ready(shared);
     for (UF_long level = 0; level < cluster_levels; ++level) {
       const int stopped = kls_egraph_refactor_should_stop(shared);
 
@@ -4572,21 +4935,35 @@ static void kls_egraph_refactor_worker_run(kls_egraph_refactor_worker *worker) {
           const UF_long *parts =
             solver->refactor_level_thread_ptr +
             level * (UF_long)(shared->thread_count + 1);
-          for (UF_long pos = parts[worker->tid];
-               pos < parts[worker->tid + 1]; ++pos) {
-            const UF_long col = solver->refactor_level_cols[pos];
-            if (!kls_egraph_refactor_dispatch_column(worker, col, 0)) {
-              break;
-            }
-            if (direct_cluster_done != NULL) {
-              if (!shared->cluster_done_premarked) {
-                atomic_store_explicit(&direct_cluster_done[col],
-                                      direct_cluster_generation,
-                                      memory_order_release);
+          if (use_compact_levels) {
+            atomic_uint *const pdone =
+              shared->cluster_done_premarked
+                ? NULL
+                : (direct_cluster_done != NULL
+                     ? direct_cluster_done : shared->pipeline_done);
+            const unsigned int pgen =
+              direct_cluster_done != NULL
+                ? direct_cluster_generation : shared->pipeline_generation;
+            kls_egraph_run_compact_desc_range(
+              worker, solver->refactor_level_desc, parts[worker->tid],
+              parts[worker->tid + 1], pdone, pgen);
+          } else {
+            for (UF_long pos = parts[worker->tid];
+                 pos < parts[worker->tid + 1]; ++pos) {
+              const UF_long col = solver->refactor_level_cols[pos];
+              if (!kls_egraph_refactor_dispatch_column(worker, col, 0)) {
+                break;
               }
-            } else {
-              kls_egraph_refactor_mark_done(shared, col);
+              if (direct_cluster_done != NULL) {
+                if (!shared->cluster_done_premarked) {
+                  atomic_store_explicit(&direct_cluster_done[col],
+                                        direct_cluster_generation,
+                                        memory_order_release);
+                }
+              } else {
+                kls_egraph_refactor_mark_done(shared, col);
 
+              }
             }
           }
         } else {
@@ -7850,7 +8227,9 @@ static int kls_egraph_mapped_refactor(kls_solver *solver,
   }
   if (!check_pivots &&
       (kls_repeated_update_workload(&solver->options) ||
-       solver->egraph_refactor_calls >= 1u) &&
+       solver->egraph_refactor_calls >= 1u ||
+       (!kls_pts_tsolve_adopted(solver) &&
+        kls_pts_transpose_solve_candidate(solver))) &&
       (kls_pts_solve_available(solver) || kls_pts_tsolve_adopted(solver) ||
        kls_pts_transpose_solve_candidate(solver)) &&
       atomic_load_explicit(&pool->worker_spin_iters,
@@ -8033,6 +8412,16 @@ static int kls_egraph_mapped_refactor(kls_solver *solver,
     if (count > 0) {
       shared->use_private_prefix =
         kls_select_private_prefix(solver, count, thread_count);
+      if (kls_authoritative_packed_lu_enabled(solver) &&
+          kls_ensure_authoritative_packed_l_values(solver) &&
+          kls_ensure_authoritative_packed_u_values(solver)) {
+        if (shared->use_private_prefix) {
+          kls_build_private_prefix_compact(solver);
+        } else {
+          kls_ensure_compact_level_desc(
+            solver, solver->refactor_level_cols, count);
+        }
+      }
       const kls_private_prefix *plan = &solver->private_prefix;
       if (plan->columns != NULL && plan->choice == 0) {
         prefix_trial_start = kls_now_seconds();
@@ -8103,6 +8492,27 @@ static int kls_egraph_mapped_refactor(kls_solver *solver,
     native_u_values = solver->refactor_u_values;
     solver->refactor_l_values = solver->refactor_l_packed_values;
     solver->refactor_u_values = solver->refactor_u_packed_values;
+    if (shared->use_private_prefix) {
+      kls_build_private_prefix_compact(solver);
+    } else if (shared->separator_private && shared->btf_unscaled_plain) {
+      const int use_alpha4_sep =
+        solver->eg_cluster_choice == 2 &&
+        solver->refactor_separator_private_cols_alpha4 != NULL &&
+        solver->refactor_separator_private_thread_ptr_alpha4 != NULL;
+      kls_ensure_compact_sep_desc(
+        solver,
+        use_alpha4_sep ? solver->refactor_separator_private_cols_alpha4
+                       : solver->refactor_separator_private_cols,
+        use_alpha4_sep ? solver->refactor_separator_private_column_count_alpha4
+                       : solver->refactor_separator_private_column_count);
+    } else if (shared->btf_unscaled_plain &&
+               shared->cluster_level_count > 0u &&
+               solver->refactor_level_ptr != NULL &&
+               solver->refactor_level_cols != NULL) {
+      kls_ensure_compact_level_desc(
+        solver, solver->refactor_level_cols,
+        solver->refactor_level_ptr[shared->cluster_level_count]);
+    }
   }
 
   for (int i = 0; i < thread_count; ++i) {
