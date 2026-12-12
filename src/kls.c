@@ -870,6 +870,8 @@ struct kls_solver {
   int refactor_l_dense_prefix_tried;
   unsigned refactor_l_dense_prefix_warm;
   unsigned egraph_refactor_calls;
+  double *direct_app_x_target;
+  int direct_app_x_verified;
   int32_t *refactor_l_indices32_storage;
   int32_t **refactor_l_sorted_indices32;
   int32_t *refactor_l_sorted_indices32_storage;
@@ -1754,6 +1756,7 @@ typedef struct kls_egraph_refactor_shared {
   const double *snapshot_copy_input;
   double *snapshot_copy_output;
   UF_long snapshot_copy_nnz;
+  int snapshot_copy_stream;
   _Atomic int snapshot_copy_nonfinite;
 } kls_egraph_refactor_shared;
 
@@ -2757,9 +2760,84 @@ kls_store_l_i32_avx512(double *restrict x,
   }
 }
 
+__attribute__((target("avx512f"), noinline)) static int
+kls_copy_and_check_finite_avx512(double *restrict dst,
+                                 const double *restrict src,
+                                 size_t count,
+                                 int stream_stores) {
+  size_t p = 0u;
+  int finite = 1;
+  if (stream_stores && count >= 16u) {
+    while (p < count && (((uintptr_t)(dst + p)) & 63u) != 0u) {
+      uint64_t bits;
+      memcpy(&bits, src + p, sizeof(bits));
+      memcpy(dst + p, &bits, sizeof(bits));
+      if ((bits & UINT64_C(0x7ff0000000000000)) ==
+          UINT64_C(0x7ff0000000000000)) {
+        finite = 0;
+      }
+      ++p;
+    }
+    const __m512i exp_mask =
+      _mm512_set1_epi64((long long)UINT64_C(0x7ff0000000000000));
+    __mmask8 nf_acc = 0;
+    for (; p + 8u <= count; p += 8u) {
+      const __m512i v = _mm512_loadu_si512((const void *)(src + p));
+      _mm512_stream_si512((void *)(dst + p), v);
+      nf_acc |= _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, exp_mask), exp_mask);
+    }
+    _mm_sfence();
+    if (nf_acc != 0) finite = 0;
+  } else {
+    const __m512i exp_mask =
+      _mm512_set1_epi64((long long)UINT64_C(0x7ff0000000000000));
+    __mmask8 nf_acc = 0;
+    for (; p + 8u <= count; p += 8u) {
+      const __m512i v = _mm512_loadu_si512((const void *)(src + p));
+      _mm512_storeu_si512((void *)(dst + p), v);
+      nf_acc |= _mm512_cmpeq_epi64_mask(_mm512_and_si512(v, exp_mask), exp_mask);
+    }
+    if (nf_acc != 0) finite = 0;
+  }
+  for (; p < count; ++p) {
+    uint64_t bits;
+    memcpy(&bits, src + p, sizeof(bits));
+    memcpy(dst + p, &bits, sizeof(bits));
+    if ((bits & UINT64_C(0x7ff0000000000000)) ==
+        UINT64_C(0x7ff0000000000000)) {
+      finite = 0;
+    }
+  }
+  return finite;
+}
+
 #else
 #define KLS_HAVE_AVX512_KERNELS 0
 #endif
+
+static int kls_copy_and_check_finite(double *restrict dst,
+                                     const double *restrict src,
+                                     size_t count,
+                                     int stream_stores) {
+#if KLS_HAVE_AVX512_KERNELS
+  if (count >= 16u && kls_avx512_scatter_enabled()) {
+    return kls_copy_and_check_finite_avx512(dst, src, count, stream_stores);
+  }
+#else
+  (void)stream_stores;
+#endif
+  int finite = 1;
+  for (size_t p = 0u; p < count; ++p) {
+    uint64_t bits;
+    memcpy(&bits, src + p, sizeof(bits));
+    memcpy(dst + p, &bits, sizeof(bits));
+    if ((bits & UINT64_C(0x7ff0000000000000)) ==
+        UINT64_C(0x7ff0000000000000)) {
+      finite = 0;
+    }
+  }
+  return finite;
+}
 
 static KLS_ALWAYS_INLINE void kls_scatter_subtract_i32(
   double *restrict x,
@@ -14237,7 +14315,7 @@ static int private_caller_finish_storage(kls_solver *s, int transpose, int64_t n
     /* Opting out of residual certification never turns a failed kernel into
      * success. Public wrappers still publish all RHSs atomically. */
     const double start=kls_now_seconds();
-    if(status==KLS_OK) {
+    if(status==KLS_OK && !s->direct_app_x_verified) {
       if(!ldx) ldx=s->n;
       for(int64_t rhs=0;rhs<nrhs && status==KLS_OK;++rhs)
         if(!private_all_finite(saved+(size_t)rhs*(size_t)s->n,(size_t)s->n) ||
@@ -14777,6 +14855,17 @@ static int private_solve_body(kls_solver *solver,
     b = x;
     ldb = ldx;
   }
+  const int tsolve_direct_rhs_eligible =
+    kernel_transpose && nrhs == 1 && !has_col_scale &&
+    solver->user_col_perm == NULL && !serial_mapped_vendor_solve &&
+    solver->options.threads > 1 && solver->egraph_pool != NULL &&
+    !solver->observed_parallel.active &&
+    solver->observed_parallel.choice != 1 &&
+    (solver->stats.last_refactor_path == KLS_REFACTOR_PATH_EGRAPH ||
+     solver->stats.last_refactor_path == KLS_REFACTOR_PATH_POOL) &&
+    kls_i32_solve_ready(solver) &&
+    kls_pts_transpose_solve_candidate(solver) &&
+    solver->pts != NULL && solver->pts->tsolve_decision > 0;
   if (solver->row_perm != NULL && !kernel_transpose &&
       !fused_compact_match_rhs &&
       !fused_matched_i32_rhs && !fused_matched_i32_rhs32) {
@@ -14809,6 +14898,7 @@ static int private_solve_body(kls_solver *solver,
   } else if (!fused_compact_match_rhs && !fused_general_i32_rhs &&
              !prepared_single_block_row_solve &&
              !fused_matched_i32_rhs32 &&
+             !tsolve_direct_rhs_eligible &&
              (b != x || ldb != ldx)) {
     for (int64_t rhs = 0; rhs < nrhs; ++rhs) {
       memmove(x + rhs * ldx, b + rhs * ldb, (size_t)solver->n * sizeof(double));
@@ -14920,7 +15010,10 @@ static int private_solve_body(kls_solver *solver,
   if (tsolve_candidate) {
     if (tpts->tsolve_decision > 0) {
       tsolve_arm = 1;
-    } else {
+    } else if (kls_repeated_update_workload(&solver->options) ||
+               solver->egraph_refactor_calls >= 4u) {
+      /* Wait until the pool spin budget and core affinity have warmed up
+         before timing the 6-solve transpose tournament. */
       const int sample =
         tpts->tsolve_samples[0] + tpts->tsolve_samples[1];
       tsolve_arm = sample == 1 || sample == 2 || sample == 4;
@@ -14928,12 +15021,37 @@ static int private_solve_body(kls_solver *solver,
     }
     if (tsolve_arm) {
       solver->common.status = TRILINOS_KLU_OK;
-      ok = kls_pts_transpose_solve(solver, x);
+      const int atomic_direct =
+        tsolve_direct_rhs_eligible &&
+        solver->direct_app_x_target != NULL &&
+        !solver->in_solve_refinement &&
+        solver->accuracy_policy == KLS_ACCURACY_APPLICATION_MANAGED &&
+        solver->row_perm == NULL && !has_row_scale;
+      const double *rhs_src = tsolve_direct_rhs_eligible ? b : x;
+      double *x_dst = atomic_direct ? solver->direct_app_x_target : x;
+      const UF_long t_res =
+        kls_pts_transpose_solve(solver, rhs_src, x_dst, atomic_direct);
+      if (t_res < 0) {
+        solver->stats.solve_seconds = kls_now_seconds() - start;
+        solver->stats.last_kernel_status = (int)solver->common.status;
+        return KLS_ERR_SOLVE_FAILED;
+      }
+      ok = t_res;
+      if (ok && atomic_direct) {
+        solver->direct_app_x_verified = 1;
+      }
       if (!ok) {
+        if (tsolve_direct_rhs_eligible && (b != x || ldb != ldx)) {
+          memmove(x, b, (size_t)solver->n * sizeof(double));
+        }
         tsolve_arm = 0;
         tsolve_start = 0.0;
       }
+    } else if (tsolve_direct_rhs_eligible && (b != x || ldb != ldx)) {
+      memmove(x, b, (size_t)solver->n * sizeof(double));
     }
+  } else if (tsolve_direct_rhs_eligible && (b != x || ldb != ldx)) {
+    memmove(x, b, (size_t)solver->n * sizeof(double));
   }
   if (!ok &&
       (solver->refactor_l_packed_valid || solver->refactor_u_packed_valid) &&
@@ -17052,15 +17170,36 @@ static int kls_refactor_solve_full(kls_solver *s, const double *values,
   /* The frame belongs to this call, including nested recovery. */
   double *const frame=private_caller_frame_acquire(s,nrhs);
   const int local=frame!=NULL;
+  const int direct_app_mode =
+    local && s != NULL && s->symbolic != NULL && s->n > 0 &&
+    nrhs == 1 && b != NULL && x != NULL &&
+    (!ldb || ldb == (int64_t)s->n) && (!ldx || ldx == (int64_t)s->n) &&
+    ((uintptr_t)x + (size_t)s->n * sizeof(double) <= (uintptr_t)b ||
+     (uintptr_t)b + (size_t)s->n * sizeof(double) <= (uintptr_t)x) &&
+    !s->private_caller_depth &&
+    s->accuracy_policy == KLS_ACCURACY_APPLICATION_MANAGED &&
+    !s->observed_parallel.active && s->observed_parallel.choice != 1 &&
+    !(kls_observed_parallel_incumbent_path(s) &&
+      kls_observed_parallel_pending(s)) &&
+    !(s->observed_parallel.choice < 0 && s->observed_parallel.reopen > 0);
   double *saved = NULL;
-  int status = private_caller_rhs_storage(s,nrhs,b,ldb,x,ldx,&saved,frame);
-  if (status != KLS_OK) { if(local) s->caller_frame_busy=0;return status; }
+  int status = KLS_OK;
+  if (direct_app_mode) {
+    saved = (double *)(uintptr_t)b;
+  } else {
+    status = private_caller_rhs_storage(s,nrhs,b,ldb,x,ldx,&saved,frame);
+    if (status != KLS_OK) { if(local) s->caller_frame_busy=0;return status; }
+  }
   double *candidate = local?frame+s->n:calloc((size_t)nrhs*(size_t)s->n,sizeof(double));
-  if(local)memset(candidate,0,(size_t)s->n*sizeof(double));
+  if(local && !direct_app_mode)memset(candidate,0,(size_t)s->n*sizeof(double));
 #ifdef KLS_CALLER_LOCAL_FRAME_TEST_EVENT
   KLS_CALLER_LOCAL_FRAME_TEST_EVENT(local);
 #endif
   if (!candidate) { if(!local)free(saved);return KLS_ERR_OUT_OF_MEMORY; }
+  if (s) {
+    s->direct_app_x_target = direct_app_mode ? x : NULL;
+    s->direct_app_x_verified = 0;
+  }
   /* Do not mark numeric updates as nested recovery: this API publishes a new
    * caller matrix even when its unchanged-matrix shortcut bypasses solve. */
   if (!s->private_caller_depth) s->private_cold_deadline = 0;
@@ -17118,10 +17257,12 @@ static int kls_refactor_solve_full(kls_solver *s, const double *values,
     }
   }
   if (status != KLS_OK) s->verified_rhs_valid = 0;
-  if (status == KLS_OK)
+  if (status == KLS_OK && !s->direct_app_x_verified)
     for (int64_t k=0;k<nrhs;++k)
       memcpy(x+(size_t)k*(ldx?ldx:s->n),candidate+(size_t)k*s->n,
              (size_t)s->n*sizeof(double));
+  s->direct_app_x_target = NULL;
+  s->direct_app_x_verified = 0;
   if(local) s->caller_frame_busy=0; else free(candidate);
   return status;
 }

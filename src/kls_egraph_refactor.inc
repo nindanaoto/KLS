@@ -5388,11 +5388,10 @@ static KLS_ALWAYS_INLINE void kls_egraph_refactor_pool_run_worker(
       (shared->snapshot_copy_nnz * (UF_long)(worker->tid + 1)) /
       (UF_long)shared->thread_count;
     if (end > begin) {
-      memcpy(shared->snapshot_copy_output + begin,
-             shared->snapshot_copy_input + begin,
-             (size_t)(end - begin) * sizeof(*shared->snapshot_copy_output));
-      if (!private_all_finite(shared->snapshot_copy_input + begin,
-                              (size_t)(end - begin))) {
+      if (!kls_copy_and_check_finite(shared->snapshot_copy_output + begin,
+                                     shared->snapshot_copy_input + begin,
+                                     (size_t)(end - begin),
+                                     shared->snapshot_copy_stream)) {
         atomic_store_explicit(&shared->snapshot_copy_nonfinite, 1,
                               memory_order_relaxed);
       }
@@ -7851,8 +7850,9 @@ static int kls_egraph_mapped_refactor(kls_solver *solver,
   }
   if (!check_pivots &&
       (kls_repeated_update_workload(&solver->options) ||
-       solver->egraph_refactor_calls >= 4u) &&
-      (kls_pts_solve_available(solver) || kls_pts_tsolve_adopted(solver)) &&
+       solver->egraph_refactor_calls >= 1u) &&
+      (kls_pts_solve_available(solver) || kls_pts_tsolve_adopted(solver) ||
+       kls_pts_transpose_solve_candidate(solver)) &&
       atomic_load_explicit(&pool->worker_spin_iters,
                            memory_order_relaxed) < 200000u) {
     /* A retained EGraph crew is reused by the following solve/value phases
@@ -8087,6 +8087,12 @@ static int kls_egraph_mapped_refactor(kls_solver *solver,
   shared->snapshot_copy_output =
     parallel_snapshot_copy ? solver->private_original->values : NULL;
   shared->snapshot_copy_nnz = parallel_snapshot_copy ? solver->nnz : 0u;
+  shared->snapshot_copy_stream =
+    parallel_snapshot_copy &&
+    solver->accuracy_policy == KLS_ACCURACY_APPLICATION_MANAGED &&
+    !solver->observed_parallel.active &&
+    solver->observed_parallel.choice != 1 &&
+    solver->snb_auto.choice <= 0;
   atomic_store_explicit(&shared->snapshot_copy_nonfinite, 0,
                         memory_order_relaxed);
 

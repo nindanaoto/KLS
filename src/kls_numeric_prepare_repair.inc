@@ -6017,6 +6017,7 @@ static void kls_sync_authoritative_packed_u_values(kls_solver *solver) {
 
 static uint64_t kls_execution_domain_llc_bytes(void);
 static int kls_pts_tsolve_adopted(const kls_solver *solver);
+static int kls_pts_transpose_solve_candidate(const kls_solver *solver);
 
 static int kls_authoritative_packed_lu_enabled(const kls_solver *solver) {
   if (solver == NULL || solver->i32solve_state <= 0 ||

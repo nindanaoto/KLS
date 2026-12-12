@@ -11919,7 +11919,8 @@ typedef struct kls_pts_stream_run {
    the right-hand-side gather, the off-diagonal block rows and the answer
    scatter of the partitioned block run inside the parallel phases. */
 typedef struct kls_pts_transpose_io {
-  double *x;                        /* caller vector: b in, answer out */
+  const double *b;                  /* caller RHS vector, length n */
+  double *x;                        /* caller answer vector, length n */
   double *X;                        /* numeric-frame work vector, length n */
   const UF_long *q;
   const UF_long *pnum;
@@ -11927,6 +11928,12 @@ typedef struct kls_pts_transpose_io {
   const UF_long *offi;
   const double *offx;
   const double *rs;
+  kls_solver *solver;               /* for trailing BTF blocks under defer_scatter */
+  UF_long pk1;
+  UF_long pk2;
+  UF_long n;
+  int defer_scatter;                /* verify finite in parallel before writing x */
+  _Atomic int *nonfinite;
 } kls_pts_transpose_io;
 
 typedef struct kls_pts_s {

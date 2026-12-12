@@ -1142,6 +1142,74 @@ static KLS_ALWAYS_INLINE double kls_pts_row_gather(
    the way down, so those whole-vector passes ride the same phases: every
    read of the caller's vector in this block precedes the first write.  Phase hand-offs spin: the two serial windows are
    a small part of a solve that is itself shorter than a futex round trip. */
+static int kls_pts_solve_trailing_blocks(const kls_pts_transpose_io *io,
+                                         const kls_pts *pts) {
+  const kls_solver *solver = io->solver;
+  const trilinos_klu_l_symbolic *symbolic = solver->symbolic;
+  trilinos_klu_l_numeric *numeric = solver->numeric;
+  const UF_long *R = symbolic->R;
+  const UF_long *offp = numeric->Offp;
+  const UF_long *offi = numeric->Offi;
+  const double *offx = (const double *)numeric->Offx;
+  const double *udiag = (const double *)numeric->Udiag;
+  const double *rs = io->rs;
+  const uint32_t *llen32 = solver->i32solve_llen;
+  const uint32_t *ulen32 = solver->i32solve_ulen;
+  const uint32_t *loff32 = solver->i32solve_loff32;
+  const uint32_t *uoff32 = solver->i32solve_uoff32;
+  double *const *l64 = solver->refactor_l_packed_valid
+    ? solver->refactor_l_packed_values : NULL;
+  double *const *u64 = solver->refactor_u_packed_valid
+    ? solver->refactor_u_packed_values : NULL;
+  double *X = io->X;
+  int nf = 0;
+  for (UF_long block = pts->block + 1u; block < symbolic->nblocks; ++block) {
+    const UF_long k1 = R[block];
+    const UF_long k2 = R[block + 1u];
+    const UF_long nk = k2 - k1;
+    for (UF_long k = k1; k < k2; ++k) {
+      double value = X[k];
+      const UF_long pend = offp[k + 1u];
+      for (UF_long p = offp[k]; p < pend; ++p) {
+        value -= offx[p] * X[offi[p]];
+      }
+      X[k] = value;
+    }
+    if (nk == 1u) {
+      const double v = X[k1] / udiag[k1];
+      X[k1] = v;
+      if (!isfinite(rs != NULL ? v / rs[k1] : v)) nf = 1;
+      continue;
+    }
+    double *Xb = X + k1;
+    double *lu = (double *)numeric->LUbx[block];
+    for (UF_long k = 0; k < nk; ++k) {
+      const UF_long g = k1 + k;
+      const UF_long len = ulen32 != NULL
+        ? (UF_long)ulen32[g] : numeric->Ulen[g];
+      const double *ux = u64 != NULL && u64[g] != NULL
+        ? u64[g] : lu + numeric->Uip[g] + kls_klu_units_for_indices(len);
+      const int32_t *ui = solver->i32solve_u +
+        (uoff32 != NULL ? (int64_t)uoff32[g] : solver->i32solve_uoff[g]);
+      const double value = kls_pts_row_gather(ux, ui, Xb, len, Xb[k]);
+      Xb[k] = value / udiag[g];
+    }
+    for (UF_long k = nk; k-- > 0;) {
+      const UF_long g = k1 + k;
+      const UF_long len = llen32 != NULL
+        ? (UF_long)llen32[g] : numeric->Llen[g];
+      const double *lx = l64 != NULL && l64[g] != NULL
+        ? l64[g] : lu + numeric->Lip[g] + kls_klu_units_for_indices(len);
+      const int32_t *li = solver->i32solve_l +
+        (loff32 != NULL ? (int64_t)loff32[g] : solver->i32solve_loff[g]);
+      const double value = kls_pts_row_gather(lx, li, Xb, len, Xb[k]);
+      Xb[k] = value;
+      if (!isfinite(rs != NULL ? value / rs[g] : value)) nf = 1;
+    }
+  }
+  return nf;
+}
+
 static void kls_pts_worker_body_transpose(kls_pts_arg *a) {
   kls_pts *pts = a->pts;
   const kls_pts_transpose_io *io = pts->tio;
@@ -1150,6 +1218,8 @@ static void kls_pts_worker_body_transpose(kls_pts_arg *a) {
   const UF_long gk0 = a->gk0;
   double *Xb = a->Xb;
   const double *X = io->X;
+  const int defer = io->defer_scatter;
+  int local_nf = 0;
   for (int64_t q = b0; q < b1; ++q) {
     const int32_t k = pts->tcols[q];
     const UF_long g = gk0 + (UF_long)k;
@@ -1160,7 +1230,8 @@ static void kls_pts_worker_body_transpose(kls_pts_arg *a) {
       : a->lu + a->uip[k] + kls_klu_units_for_indices(len);
     const int32_t *ui = a->i32u +
       (a->uoff32 != NULL ? (int64_t)a->uoff32[k] : a->uoff[k]);
-    double value = io->x[io->q[g]];
+    double value = io->b[io->q[g]];
+    if (defer && !isfinite(value)) local_nf = 1;
     if (io->offp != NULL) {
       const UF_long pend = io->offp[g + 1u];
       for (UF_long p = io->offp[g]; p < pend; ++p) {
@@ -1189,7 +1260,8 @@ static void kls_pts_worker_body_transpose(kls_pts_arg *a) {
         : a->lu + a->uip[k] + kls_klu_units_for_indices(len);
       const int32_t *ui = a->i32u +
         (a->uoff32 != NULL ? (int64_t)a->uoff32[k] : a->uoff[k]);
-      double value = io->x[io->q[g]];
+      double value = io->b[io->q[g]];
+      if (defer && !isfinite(value)) local_nf = 1;
       if (io->offp != NULL) {
         const UF_long pend = io->offp[g + 1u];
         for (UF_long p = io->offp[g]; p < pend; ++p) {
@@ -1214,7 +1286,12 @@ static void kls_pts_worker_body_transpose(kls_pts_arg *a) {
         (a->loff32 != NULL ? (int64_t)a->loff32[k] : a->loff[k]);
       const double value = kls_pts_row_gather(lx, li, Xb, len, Xb[k]);
       Xb[k] = value;
-      io->x[io->pnum[g]] = io->rs != NULL ? value / io->rs[g] : value;
+      if (defer) {
+        const double out = io->rs != NULL ? value / io->rs[g] : value;
+        if (!isfinite(out)) local_nf = 1;
+      } else {
+        io->x[io->pnum[g]] = io->rs != NULL ? value / io->rs[g] : value;
+      }
     }
     atomic_store_explicit(&a->tsync[1], 1, memory_order_release);
   } else {
@@ -1234,7 +1311,57 @@ static void kls_pts_worker_body_transpose(kls_pts_arg *a) {
       (a->loff32 != NULL ? (int64_t)a->loff32[k] : a->loff[k]);
     const double value = kls_pts_row_gather(lx, li, Xb, len, Xb[k]);
     Xb[k] = value;
-    io->x[io->pnum[g]] = io->rs != NULL ? value / io->rs[g] : value;
+    if (defer) {
+      const double out = io->rs != NULL ? value / io->rs[g] : value;
+      if (!isfinite(out)) local_nf = 1;
+    } else {
+      io->x[io->pnum[g]] = io->rs != NULL ? value / io->rs[g] : value;
+    }
+  }
+  if (defer) {
+    if (local_nf) {
+      atomic_store_explicit(io->nonfinite, 1, memory_order_relaxed);
+    }
+    atomic_fetch_add_explicit(&a->tsync[2], 1, memory_order_release);
+    if (a->tid == 0) {
+      while (atomic_load_explicit(&a->tsync[2], memory_order_acquire) <
+             pts->nthreads) {
+        kls_cpu_relax();
+      }
+      if (io->pk2 < io->n &&
+          atomic_load_explicit(io->nonfinite, memory_order_relaxed) == 0) {
+        if (kls_pts_solve_trailing_blocks(io, pts)) {
+          atomic_store_explicit(io->nonfinite, 1, memory_order_relaxed);
+        }
+      }
+      atomic_store_explicit(&a->tsync[3], 1, memory_order_release);
+    } else {
+      while (atomic_load_explicit(&a->tsync[3], memory_order_acquire) == 0) {
+        kls_cpu_relax();
+      }
+    }
+    if (atomic_load_explicit(io->nonfinite, memory_order_acquire) == 0) {
+      for (int64_t q = b0; q < b1; ++q) {
+        const int32_t k = pts->tcols[q];
+        const UF_long g = gk0 + (UF_long)k;
+        io->x[io->pnum[g]] = io->rs != NULL ? Xb[k] / io->rs[g] : Xb[k];
+      }
+      if (a->tid == 0) {
+        const int64_t ntop = pts->ntop;
+        const int32_t *top_cols = pts->top_cols;
+        for (int64_t j = 0; j < ntop; ++j) {
+          const int32_t k = top_cols[j];
+          const UF_long g = gk0 + (UF_long)k;
+          io->x[io->pnum[g]] = io->rs != NULL ? Xb[k] / io->rs[g] : Xb[k];
+        }
+        for (UF_long k = 0; k < io->pk1; ++k) {
+          io->x[io->pnum[k]] = io->rs != NULL ? X[k] / io->rs[k] : X[k];
+        }
+        for (UF_long k = io->pk2; k < io->n; ++k) {
+          io->x[io->pnum[k]] = io->rs != NULL ? X[k] / io->rs[k] : X[k];
+        }
+      }
+    }
   }
 }
 
@@ -1378,7 +1505,7 @@ typedef struct kls_pts_pool_job {
   double *const *u64;
   UF_long gk0;
   int forward_only;
-  _Atomic int tsync[2];
+  _Atomic int tsync[4];
 } kls_pts_pool_job;
 
 static void kls_pts_pool_worker_run(kls_egraph_refactor_worker *worker) {
@@ -1486,6 +1613,8 @@ static int kls_pts_block_pool(kls_solver *solver,
   job.forward_only = forward_only;
   atomic_init(&job.tsync[0], 0);
   atomic_init(&job.tsync[1], 0);
+  atomic_init(&job.tsync[2], 0);
+  atomic_init(&job.tsync[3], 0);
 
   shared->solver = solver;
   shared->thread_count = pts->nthreads;

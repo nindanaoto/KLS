@@ -1862,9 +1862,15 @@ static int kls_pts_transpose_solve_candidate(const kls_solver *solver) {
 
 /* One-rhs solve with klu_l_tsolve semantics over the i32 streams, reading
    packed refactor values where they are authoritative.  The partitioned block
-   runs on the pool; every other block is a serial gather.  Returns 0 without
-   touching x when the pool is busy. */
-static UF_long kls_pts_transpose_solve(kls_solver *solver, double *x) {
+   runs on the pool; every other block is a serial gather.  Reads RHS from
+   rhs_in and writes the answer to x_out (they may alias).  When
+   atomic_direct_x is set, verifies finiteness of all n inputs and outputs in
+   parallel before touching x_out and returns -1 on non-finite data.  Returns 0
+   without touching x_out when the pool is busy. */
+static UF_long kls_pts_transpose_solve(kls_solver *solver,
+                                       const double *rhs_in,
+                                       double *x_out,
+                                       int atomic_direct_x) {
   const trilinos_klu_l_symbolic *symbolic = solver->symbolic;
   trilinos_klu_l_numeric *numeric = solver->numeric;
   kls_pts *pts = solver->pts;
@@ -1895,17 +1901,27 @@ static UF_long kls_pts_transpose_solve(kls_solver *solver, double *x) {
   }
   /* The partitioned block gathers, applies its off-diagonal rows and
      scatters inside its parallel phases; only the other blocks do so here.
-     Their gathers all precede that block's first write into x. */
+     Their gathers all precede that block's first write into x_out. */
   const UF_long pk1 = pts->k1;
   const UF_long pk2 = pts->k1 + pts->nk;
+  int pre_nf = 0;
   for (UF_long k = 0; k < pk1; ++k) {
-    X[k] = x[Q[k]];
+    const double v = rhs_in[Q[k]];
+    if (atomic_direct_x && !isfinite(v)) pre_nf = 1;
+    X[k] = v;
   }
   for (UF_long k = pk2; k < n; ++k) {
-    X[k] = x[Q[k]];
+    const double v = rhs_in[Q[k]];
+    if (atomic_direct_x && !isfinite(v)) pre_nf = 1;
+    X[k] = v;
   }
+  if (pre_nf) return -1;
+  _Atomic int nonfinite;
+  atomic_init(&nonfinite, 0);
   int ok = 1;
-  for (UF_long block = 0; ok && block < symbolic->nblocks; ++block) {
+  const UF_long end_block =
+    atomic_direct_x ? pts->block + 1u : symbolic->nblocks;
+  for (UF_long block = 0; ok && block < end_block; ++block) {
     const UF_long k1 = R[block];
     const UF_long k2 = R[block + 1u];
     const UF_long nk = k2 - k1;
@@ -1920,16 +1936,21 @@ static UF_long kls_pts_transpose_solve(kls_solver *solver, double *x) {
       }
     }
     if (nk == 1u) {
-      X[k1] /= udiag[k1];
+      const double v = X[k1] / udiag[k1];
+      X[k1] = v;
+      if (atomic_direct_x && !isfinite(rs != NULL ? v / rs[k1] : v)) {
+        return -1;
+      }
       continue;
     }
     double *Xb = X + k1;
     double *lu = (double *)numeric->LUbx[block];
     if (block == pts->block) {
       const kls_pts_transpose_io io = {
-        .x = x, .X = X, .q = Q, .pnum = pnum,
+        .b = rhs_in, .x = x_out, .X = X, .q = Q, .pnum = pnum,
         .offp = block > 0u ? offp : NULL, .offi = offi, .offx = offx,
-        .rs = rs,
+        .rs = rs, .solver = solver, .pk1 = pk1, .pk2 = pk2, .n = n,
+        .defer_scatter = atomic_direct_x, .nonfinite = &nonfinite,
       };
       pts->tio = &io;
       ok = kls_pts_block_pool(solver, Xb, lu, numeric->Lip + k1,
@@ -1966,18 +1987,24 @@ static UF_long kls_pts_transpose_solve(kls_solver *solver, double *x) {
         value -= lx[p] * Xb[li[p]];
       }
       Xb[k] = value;
+      if (atomic_direct_x && !isfinite(rs != NULL ? value / rs[g] : value)) {
+        return -1;
+      }
     }
   }
   if (!ok) {
     /* The pool declines only before dispatching a worker: X holds this
-       call's scratch and x is untouched. */
+       call's scratch and x_out is untouched. */
     return 0;
   }
+  if (atomic_direct_x) {
+    return atomic_load_explicit(&nonfinite, memory_order_acquire) ? -1 : 1;
+  }
   for (UF_long k = 0; k < pk1; ++k) {
-    x[pnum[k]] = rs != NULL ? X[k] / rs[k] : X[k];
+    x_out[pnum[k]] = rs != NULL ? X[k] / rs[k] : X[k];
   }
   for (UF_long k = pk2; k < n; ++k) {
-    x[pnum[k]] = rs != NULL ? X[k] / rs[k] : X[k];
+    x_out[pnum[k]] = rs != NULL ? X[k] / rs[k] : X[k];
   }
   return 1;
 }
