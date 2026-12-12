@@ -16711,12 +16711,16 @@ static int kls_refactor_solve_impl(kls_solver *solver,
         solver->small_btf_fused_rhs = b;
       }
     }
+    kls_affinity_scope combined_affinity = kls_affinity_scope_enter(
+      solver->egraph_pool != NULL
+        ? solver->egraph_pool->caller_affinity_cpu : -1);
     const int refactor_status = kls_refactor(solver, values);
     solver->small_btf_fused_values = NULL;
     if (refactor_status != KLS_OK) solver->small_btf_fused_ready = 0;
     const int combined_status = refactor_status == KLS_OK
       ? kls_solve(solver, nrhs, b, effective_ldb, x, effective_ldx)
       : refactor_status;
+    kls_affinity_scope_leave(&combined_affinity);
     solver->small_btf_fused_ready = 0;
     solver->small_btf_fused_rhs = NULL;
     return combined_status;

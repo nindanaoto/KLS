@@ -5405,7 +5405,9 @@ static KLS_ALWAYS_INLINE void kls_egraph_refactor_pool_run_worker(
 typedef struct kls_affinity_scope {
   cpu_set_t saved;
   int active;
+  int prev_cpu;
 } kls_affinity_scope;
+static _Thread_local int kls_affinity_pinned_cpu = -1;
 
 /* One short read: a stdio stream would allocate and release a buffer for
    each of these one-line files. */
@@ -5597,9 +5599,10 @@ static int kls_compact_llc_affinity_plan(const kls_solver *solver,
       thread_count < 2 || thread_count > CPU_SETSIZE) {
     return 0;
   }
-  if (!kls_repeated_update_workload(&solver->options)) {
-    return 0;
-  }
+  /* Resident thread pools spin on cluster barriers and dependency flags;
+     1-to-1 physical-core placement within one LLC prevents two spinning
+     workers from colliding on the same core even when the caller did not
+     supply a static expected_refactorizations hint. */
 
   if (sched_getaffinity(0, sizeof(*allowed_out), allowed_out) != 0) {
     return 0;
@@ -5770,7 +5773,8 @@ static int kls_compact_llc_affinity_plan(const kls_solver *solver,
 static kls_affinity_scope kls_affinity_scope_enter(int cpu) {
   kls_affinity_scope scope;
   memset(&scope, 0, sizeof(scope));
-  if (cpu < 0 || cpu >= CPU_SETSIZE ||
+  scope.prev_cpu = -1;
+  if (cpu < 0 || cpu >= CPU_SETSIZE || cpu == kls_affinity_pinned_cpu ||
       sched_getaffinity(0, sizeof(scope.saved), &scope.saved) != 0) {
     return scope;
   }
@@ -5782,6 +5786,8 @@ static kls_affinity_scope kls_affinity_scope_enter(int cpu) {
   CPU_SET(cpu, &selected);
   if (sched_setaffinity(0, sizeof(selected), &selected) == 0) {
     scope.active = 1;
+    scope.prev_cpu = kls_affinity_pinned_cpu;
+    kls_affinity_pinned_cpu = cpu;
   }
   return scope;
 }
@@ -5789,6 +5795,7 @@ static kls_affinity_scope kls_affinity_scope_enter(int cpu) {
 static void kls_affinity_scope_leave(kls_affinity_scope *scope) {
   if (scope != NULL && scope->active) {
     (void)sched_setaffinity(0, sizeof(scope->saved), &scope->saved);
+    kls_affinity_pinned_cpu = scope->prev_cpu;
     scope->active = 0;
   }
 }
@@ -7842,8 +7849,10 @@ static int kls_egraph_mapped_refactor(kls_solver *solver,
   if (pool == NULL) {
     return -1;
   }
-  if (!check_pivots && kls_repeated_update_workload(&solver->options) &&
-      kls_pts_solve_available(solver) &&
+  if (!check_pivots &&
+      (kls_repeated_update_workload(&solver->options) ||
+       solver->egraph_refactor_calls >= 4u) &&
+      (kls_pts_solve_available(solver) || kls_pts_tsolve_adopted(solver)) &&
       atomic_load_explicit(&pool->worker_spin_iters,
                            memory_order_relaxed) < 200000u) {
     /* A retained EGraph crew is reused by the following solve/value phases
