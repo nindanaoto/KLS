@@ -2435,7 +2435,10 @@ static void kls_idle_gap_dispatch(kls_idle_gap *g) {
     const uint64_t typical = sorted[(3u * KLS_IDLE_GAP_HISTORY) / 4u - 1u];
     want = longest + longest / 2u;
     if (want > KLS_IDLE_GAP_SPIN_CAP_NS) want = typical + typical / 2u;
-    if (want > KLS_IDLE_GAP_SPIN_CAP_NS) want = 0u;
+    if (want > KLS_IDLE_GAP_SPIN_CAP_NS) {
+      want = typical + typical / 8u <= KLS_IDLE_GAP_SPIN_CAP_NS
+        ? KLS_IDLE_GAP_SPIN_CAP_NS : 0u;
+    }
   }
   atomic_store_explicit(&g->budget_ns, want, memory_order_relaxed);
   /* Gaps too long to poll through can still be predictable: a caller that

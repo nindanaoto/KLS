@@ -449,6 +449,11 @@ static int componentwise_certify_executor_body(kls_componentwise_plan **owner,in
          * this fact and retain the ordinary stateless path. */
         accumulated_rejected=accepted==0 && plan->eligible>0;
         if(accumulated_rejected && correction) {
+          if(verdict_only) {
+            const int fast_rej=componentwise_verdict_fast_rejection_rows(
+                plan,threads,p,rows,a,b,x,transpose,upper,correction);
+            if(fast_rej!=-2) return fast_rej;
+          }
           const int interval=componentwise_interval_rows(plan,p,rows,a,b,x,
               transpose,upper,correction);
           if(interval!=-2) return interval;

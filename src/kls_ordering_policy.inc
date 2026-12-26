@@ -11297,8 +11297,18 @@ static int should_try_auto_metis(const kls_solver *solver) {
     const int realized_economics_stable =
       symbolic_fill > 0.0 && (double)fill <= 1.10 * symbolic_fill &&
       (!(symbolic_flops > 0.0) || flops <= 1.25 * symbolic_flops);
+    const int low_fill_expansion =
+      solver->nnz > 0u && (double)fill <= 2.5 * (double)solver->nnz &&
+      (!(symbolic_flops > 0.0) || flops <= 2.0 * symbolic_flops);
+    if (low_fill_expansion) {
+      /* Realized factor fill is already close to input sparsity without
+         arithmetic blow-up; a late nested-dissection ordering cannot cut
+         substantial fill and would only pay graph-partitioning overhead. */
+      return 0;
+    }
     const int high_absolute_refactor_cost =
-      solver->n >= 100000u && flops >= 1.0e8 && fill >= 1000000u;
+      solver->n >= 100000u && flops >= 1.0e8 && fill >= 1000000u &&
+      (solver->nnz == 0u || (double)fill > 4.0 * (double)solver->nnz);
     if ((pivot_stable || realized_economics_stable) &&
         !high_absolute_refactor_cost) {
       /* The incumbent ordering has translated its symbolic promise into a
